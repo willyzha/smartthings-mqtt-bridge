@@ -84,3 +84,30 @@ async def test_dashboard_endpoints(dashboard_client_and_app):
             arguments=[],
             component_id="main",
         )
+
+
+@pytest.mark.asyncio
+async def test_pat_rotation_toggle(tmp_path, monkeypatch):
+    storage = TokenStorage(token_file=tmp_path / "pat.txt")
+    dashboard = SmartThingsDashboardClient(storage_state_file=tmp_path / "session.json")
+
+    monkeypatch.delenv("ENABLE_PAT_ROTATION", raising=False)
+    default_server = RotatorServer(storage=storage, dashboard_client=dashboard)
+    assert default_server.enable_pat_rotation is True
+
+    disabled_server = RotatorServer(
+        storage=storage,
+        dashboard_client=dashboard,
+        enable_pat_rotation=False,
+    )
+    assert disabled_server.enable_pat_rotation is False
+
+    async with TestClient(TestServer(disabled_server.app)) as client:
+        resp = await client.get("/health")
+        assert resp.status == 200
+        data = await resp.json()
+        assert data["pat_rotation_enabled"] is False
+
+    monkeypatch.setenv("ENABLE_PAT_ROTATION", "false")
+    env_disabled_server = RotatorServer(storage=storage, dashboard_client=dashboard)
+    assert env_disabled_server.enable_pat_rotation is False

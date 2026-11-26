@@ -96,6 +96,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         host=args.host,
         port=args.port,
         rotation_interval_hours=args.interval,
+        enable_pat_rotation=False if args.no_pat_rotation else None,
         mqtt_host=args.mqtt_host,
         mqtt_port=args.mqtt_port,
         mqtt_username=args.mqtt_user,
@@ -210,6 +211,11 @@ def main() -> None:
         type=int,
         default=20,
         help="Rotation interval hours (default: 20)",
+    )
+    p_serve.add_argument(
+        "--no-pat-rotation",
+        action="store_true",
+        help="Disable background 24-hour PAT rotation (Dashboard/MQTT-only mode)",
     )
     p_serve.add_argument(
         "--mqtt-host",

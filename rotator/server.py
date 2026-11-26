@@ -28,6 +28,14 @@ from .storage import TokenStorage
 _LOGGER = logging.getLogger(__name__)
 
 
+def _parse_bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean environment variable."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 class RotatorServer:
     """Lightweight token server & transparent reverse proxy (< 15MB RAM)."""
 
@@ -40,6 +48,7 @@ class RotatorServer:
         host: str = DEFAULT_SERVER_HOST,
         port: int = DEFAULT_SERVER_PORT,
         rotation_interval_hours: int = DEFAULT_ROTATION_INTERVAL_HOURS,
+        enable_pat_rotation: bool | None = None,
         mqtt_host: str | None = None,
         mqtt_port: int | None = None,
         mqtt_username: str | None = None,
@@ -53,6 +62,11 @@ class RotatorServer:
         self.host = host
         self.port = port
         self.rotation_interval_hours = rotation_interval_hours
+        self.enable_pat_rotation: bool = (
+            enable_pat_rotation
+            if enable_pat_rotation is not None
+            else _parse_bool_env("ENABLE_PAT_ROTATION", True)
+        )
         self.app = web.Application()
         self._session: ClientSession | None = None
         self._background_task: asyncio.Task | None = None
@@ -179,6 +193,7 @@ class RotatorServer:
             {
                 "status": "healthy",
                 "token_available": self.storage.get_token() is not None,
+                "pat_rotation_enabled": self.enable_pat_rotation,
                 "created_at": meta.get("created_at"),
                 "expires_at": expires_at,
                 "hours_left": round(hours_left, 2),
@@ -300,7 +315,11 @@ class RotatorServer:
         if self.mqtt_bridge:
             self.mqtt_bridge.start()
 
-        self._background_task = asyncio.create_task(self._rotation_loop())
+        if self.enable_pat_rotation:
+            self._background_task = asyncio.create_task(self._rotation_loop())
+        else:
+            _LOGGER.info("Background PAT rotation disabled (running in Dashboard/MQTT mode).")
+            self._background_task = None
         try:
             await asyncio.Event().wait()
         finally:

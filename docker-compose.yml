@@ -1,7 +1,7 @@
 services:
   smartthings-pat-rotator:
     build: .
-    image: smartthings-pat-rotator:latest
+    image: ghcr.io/willyzha/smartthings-pat-refresher:latest
     container_name: smartthings-pat-rotator
     restart: unless-stopped
     ports:
@@ -11,6 +11,7 @@ services:
       - ./data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      - ENABLE_PAT_ROTATION=false
       # Home Assistant MQTT Discovery Bridge:
       - MQTT_HOST=192.168.1.10
       - MQTT_PORT=1883

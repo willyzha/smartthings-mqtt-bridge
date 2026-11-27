@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "smartthings-pat-refresher"
-version = "1.0.0"
-description = "Keep SmartThings working for free: automated 24-hour PAT rotator and HACS integration"
+version = "2.0.0"
+description = "SmartThings my.smartthings.com WebSocket to Home Assistant MQTT Discovery bridge"
 readme = "README.md"
 authors = [{ name = "willyzha" }]
 license = { text = "MIT" }
@@ -17,17 +17,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-rotator = [
-    "playwright==1.49.1",
-]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "pytest-aiohttp>=1.0.0",
     "ruff>=0.3.0",
 ]
 
 [project.scripts]
-smartthings-pat-rotator = "rotator.cli:main"
+smartthings-mqtt-bridge = "smartthings_mqtt.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -36,7 +34,7 @@ asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 
 [tool.hatch.build.targets.wheel]
-packages = ["rotator"]
+packages = ["smartthings_mqtt"]
 
 [tool.ruff]
 line-length = 100

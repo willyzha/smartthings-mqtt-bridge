@@ -1,4 +1,4 @@
-"""Tests for RotatorServer SmartThings Dashboard endpoints."""
+"""Tests for BridgeServer HTTP status and control endpoints."""
 
 from __future__ import annotations
 
@@ -7,16 +7,12 @@ from unittest.mock import AsyncMock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from rotator.dashboard import SmartThingsDashboardClient
-from rotator.server import RotatorServer
-from rotator.storage import TokenStorage
+from smartthings_mqtt.dashboard import SmartThingsDashboardClient
+from smartthings_mqtt.server import BridgeServer
 
 
 @pytest.fixture
-async def dashboard_client_and_app(tmp_path):
-    token_file = tmp_path / "pat.txt"
-    storage = TokenStorage(token_file=token_file)
-
+async def bridge_client_and_app(tmp_path):
     dashboard = SmartThingsDashboardClient(storage_state_file=tmp_path / "session.json")
     dashboard.devices = {
         "dev-1": {
@@ -29,26 +25,31 @@ async def dashboard_client_and_app(tmp_path):
         "dev-1": {"washerJobState": {"value": "wash", "componentId": "main"}}
     }
 
-    server = RotatorServer(
-        storage=storage,
-        dashboard_client=dashboard,
-    )
+    server = BridgeServer(dashboard_client=dashboard)
     return server, dashboard
 
 
 @pytest.mark.asyncio
-async def test_dashboard_endpoints(dashboard_client_and_app):
-    server, dashboard = dashboard_client_and_app
+async def test_bridge_endpoints(bridge_client_and_app):
+    server, dashboard = bridge_client_and_app
     app = server.app
 
     async with TestClient(TestServer(app)) as client:
+        # GET /health
+        resp = await client.get("/health")
+        assert resp.status == 200
+        health = await resp.json()
+        assert health["status"] == "healthy"
+        assert health["devices_count"] == 1
+        assert health["mqtt_enabled"] is False
+        assert health["mqtt_bridge_connected"] is False
+
         # GET /dashboard/health
         resp = await client.get("/dashboard/health")
         assert resp.status == 200
-        health = await resp.json()
-        assert "connected" in health
-        assert "devices_count" in health
-        assert health["devices_count"] == 1
+        dash_health = await resp.json()
+        assert "connected" in dash_health
+        assert dash_health["devices_count"] == 1
 
         # GET /dashboard/devices
         resp = await client.get("/dashboard/devices")
@@ -68,6 +69,12 @@ async def test_dashboard_endpoints(dashboard_client_and_app):
         resp = await client.get("/dashboard/devices/unknown/status")
         assert resp.status == 404
 
+        # Legacy PAT endpoints removed -> 404
+        resp = await client.get("/token")
+        assert resp.status == 404
+        resp = await client.post("/rotate")
+        assert resp.status == 404
+
         # POST /dashboard/devices/{device_id}/command
         dashboard.async_send_command = AsyncMock(return_value={"status": "OK"})
         resp = await client.post(
@@ -84,30 +91,3 @@ async def test_dashboard_endpoints(dashboard_client_and_app):
             arguments=[],
             component_id="main",
         )
-
-
-@pytest.mark.asyncio
-async def test_pat_rotation_toggle(tmp_path, monkeypatch):
-    storage = TokenStorage(token_file=tmp_path / "pat.txt")
-    dashboard = SmartThingsDashboardClient(storage_state_file=tmp_path / "session.json")
-
-    monkeypatch.delenv("ENABLE_PAT_ROTATION", raising=False)
-    default_server = RotatorServer(storage=storage, dashboard_client=dashboard)
-    assert default_server.enable_pat_rotation is True
-
-    disabled_server = RotatorServer(
-        storage=storage,
-        dashboard_client=dashboard,
-        enable_pat_rotation=False,
-    )
-    assert disabled_server.enable_pat_rotation is False
-
-    async with TestClient(TestServer(disabled_server.app)) as client:
-        resp = await client.get("/health")
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["pat_rotation_enabled"] is False
-
-    monkeypatch.setenv("ENABLE_PAT_ROTATION", "false")
-    env_disabled_server = RotatorServer(storage=storage, dashboard_client=dashboard)
-    assert env_disabled_server.enable_pat_rotation is False

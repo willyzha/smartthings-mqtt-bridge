@@ -1,90 +1,93 @@
-# SmartThings PAT Refresher & Rotator
+# SmartThings Web-to-MQTT Bridge
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![HACS Custom Integration](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
 
-Keep using Samsung SmartThings with **Home Assistant** (in Docker) **100% free forever**, bypassing Samsung's 24-hour Personal Access Token (PAT) limitation and avoiding their $4.99/month developer fee.
+Bridge your Samsung SmartThings devices and appliances directly into **Home Assistant** via **MQTT Auto-Discovery** using the `my.smartthings.com` web dashboard — **100% free**, with no developer fees, no expiring 24-hour Personal Access Tokens (PATs), and no custom Home Assistant integration required.
 
 ---
 
-## Architecture Overview
+## How It Works
 
 ```mermaid
 flowchart LR
-    subgraph Host["Your Server / Docker Network"]
-        Rotator["smartthings-pat-rotator\n(Docker Container :8765)"]
-        HA["Home Assistant\n(Docker Container :8123)"]
+    subgraph Host["Your Server (Unraid / Docker)"]
+        Bridge["smartthings-mqtt-bridge\n(Container :8765)"]
         MQTT["Mosquitto MQTT Broker\n(:1883)"]
-        HACS["SmartThings Refresher\n(HACS Custom Integration)"]
-        
-        HA --- HACS
-        HACS -->|"GET /token\n(Auto-refresh)"| Rotator
-        Rotator -->|"MQTT Discovery & Telemetry\n(homeassistant/sensor/...)"| MQTT
+        HA["Home Assistant"]
+
+        Bridge -->|"MQTT Discovery & State\n(homeassistant/... / smartthings/...)"| MQTT
         MQTT -->|"Native Auto-Discovery"| HA
-        HA -->|"Control Commands\n(smartthings/.../set)"| MQTT
-        MQTT --> Rotator
+        HA -->|"Control Commands\n(smartthings/<device_id>/<cap>/set)"| MQTT
+        MQTT --> Bridge
     end
 
     subgraph Samsung["Samsung Cloud"]
-        Portal["account.smartthings.com/api/tokens\n(REST Minting Endpoint)"]
-        API["api.smartthings.com/v1\n(SmartThings REST API)"]
-        Dashboard["my.smartthings.com/socket.io\n(30-Day FeathersJS Session)"]
+        Dashboard["my.smartthings.com/socket.io\n(30-Day Rolling Web Session)"]
     end
 
-    Rotator -->|"Mints 24h PAT\n(Headless REST, every 20h)"| Portal
-    HACS -->|"Controls Devices\n(Bearer <active_pat>)"| API
-    Rotator <-->|"Persistent 30-day Push Events\n& Appliance Telemetry"| Dashboard
+    Bridge <-->|"Live Push Events + 60s Poll\n& Device Commands"| Dashboard
 ```
+
+- **Real-time WebSocket push + 60s safety-net poll**: Connects directly to `my.smartthings.com`'s Socket.IO feed (`api/subscription DEVICE_EVENT`) for instant state updates, plus a 60-second fallback poll.
+- **Native Home Assistant MQTT Discovery**: Publishes clean `has_entity_name: true` configs, dynamically resolves native device units (`°C`, `°F`, `ppm`, `%`, `µg/m³`), and supports bidirectional control (`switch`, `lock`).
+- **Auto-extending 30-day session**: Periodically calls `api/auth.create` (`extend: true`) over the active WebSocket connection.
+- **Lightweight Docker image**: Built on `python:3.12-slim` (~210 MB, multi-arch `amd64`/`arm64`) published to `ghcr.io/willyzha/smartthings-pat-refresher:latest`.
 
 ---
 
-## 3-Step Setup Guide
+## Setup Guide
 
-### Step 1: Initial Samsung Authentication
+### 1. Capture Your `my.smartthings.com` Session
 
-To mint tokens automatically, the rotator companion container needs your initial authenticated Samsung session cookies. You only need to do this once.
+You only need your browser session cookies saved in `data/storage_state.json`. Choose either option:
 
-Choose either **Option A (Headless / Recommended)** or **Option B (Desktop)**:
+#### Option A: Headless / Any Browser (Recommended for Unraid / NAS)
 
-#### Option A: Headless Server / Cookie Import (Recommended for Unraid, Proxmox, TrueNAS, VPS)
-
-1. Open your desktop browser (Chrome, Edge, Firefox, Brave) and navigate to:
-   [https://account.smartthings.com/tokens](https://account.smartthings.com/tokens)
-2. Sign in to your Samsung Account and complete 2-Step Verification.
-3. Export your cookies using either:
-   - **Method 1 (Cookie-Editor Extension)**: Install the [Cookie-Editor extension](https://cookie-editor.cgagnier.ca/), click the extension icon on `account.smartthings.com`, click **Export** > **Export as JSON**, and copy the JSON.
-   - **Method 2 (DevTools Network Tab)**: Press `F12` > click **Network** tab > refresh the page > click the `tokens` request > copy the `Cookie:` header value from Request Headers.
-4. Import into the rotator container:
+1. Open [https://my.smartthings.com](https://my.smartthings.com) in your desktop browser and sign in (completing 2FA and checking **Stay signed in** if prompted).
+2. Export cookies for `my.smartthings.com` using either:
+   - **Cookie-Editor extension** → **Export** → **Export as JSON**, or
+   - **DevTools Network tab** (`F12`) → copy the `Cookie:` header value on a `my.smartthings.com` request.
+3. Import into `data/storage_state.json`:
    ```bash
-   # Method A: Save directly to data/cookies.txt
-   mkdir -p data
-   echo "YOUR_COOKIE_STRING_OR_JSON" > data/cookies.txt
-
-   # Method B: Or run the CLI command:
-   docker compose run --rm smartthings-pat-rotator smartthings-pat-rotator import-cookies
-   # (Paste your JSON or cookie string when prompted, then press Enter + Ctrl-D)
+   docker run --rm -i -v /path/to/data:/app/data \
+     ghcr.io/willyzha/smartthings-pat-refresher:latest \
+     smartthings-mqtt-bridge import-cookies
+   # Paste your JSON or Cookie header string, then press Enter and Ctrl+D
    ```
-The rotator validates your session against Samsung's API and mints your first active 24-hour PAT in milliseconds!
 
-#### Option B: Desktop Browser Automation (Machines with GUI Display)
+#### Option B: Desktop Chrome Capture Script
 
-If running on a machine with a desktop display (or X11 forwarding):
+If running on a machine with a desktop display (requires `playwright` locally):
 ```bash
 ./scripts/interactive_login.sh
 ```
-A Google Chrome window opens directly to Samsung login without bot detection flags. Complete your login and 2FA; as soon as the Personal Access Tokens dashboard loads, the script automatically captures your live session cookies, mints a fresh token, and closes the browser for you!
+Sign in when Chrome opens; once `my.smartthings.com` loads with `cake_session`, it automatically writes `data/storage_state.json` and closes Chrome. Then copy `data/storage_state.json` to your server.
 
 ---
 
-### Step 2: Spin Up the Rotator Companion Container
+### 2. Run the Container
 
-Add `smartthings-pat-rotator` to your `docker-compose.yml` (or run next to your Home Assistant container):
+#### Option A: Unraid Docker Tab
+
+- **Repository:** `ghcr.io/willyzha/smartthings-pat-refresher:latest`
+- **Network Type:** `Bridge` (or custom network with access to your MQTT broker)
+- **Port:** `8765` → `8765` (`TCP`)
+- **Path:** `/app/data` → `/mnt/user/appdata/smartthings-pat-rotator/data` (`Read/Write`)
+- **Environment Variables:**
+  - `MQTT_HOST` = `<your-mqtt-broker-ip>`
+  - `MQTT_PORT` = `1883`
+  - `MQTT_USER` = *(optional)*
+  - `MQTT_PASSWORD` = *(optional)*
+  - `MQTT_TOPIC_PREFIX` = `smartthings`
+  - `MQTT_DISCOVERY_PREFIX` = `homeassistant`
+
+#### Option B: Docker Compose
 
 ```yaml
 services:
-  smartthings-pat-rotator:
-    build: .
-    container_name: smartthings-pat-rotator
+  smartthings-mqtt-bridge:
+    image: ghcr.io/willyzha/smartthings-pat-refresher:latest
+    container_name: smartthings-mqtt-bridge
     restart: unless-stopped
     ports:
       - "8765:8765"
@@ -92,149 +95,40 @@ services:
       - ./data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      - MQTT_HOST=192.168.1.10
+      - MQTT_PORT=1883
+      - MQTT_TOPIC_PREFIX=smartthings
+      - MQTT_DISCOVERY_PREFIX=homeassistant
 ```
 
-Start the container:
+Start it:
 ```bash
 docker compose up -d
 ```
 
-The rotator container will:
-- Serve the active PAT at `http://localhost:8765/token`.
-- Provide a health endpoint at `http://localhost:8765/health`.
-- Offer a transparent proxy with automatic Bearer token injection at `http://localhost:8765/v1/...`.
-- Run a background worker that mints a fresh token every 20 hours and purges older tokens on Samsung's cloud.
-- Maintain a **30-day persistent rolling session** with `my.smartthings.com` Socket.IO for real-time appliance push events.
+Open Home Assistant → **Settings → Devices & Services → MQTT** — all discovered SmartThings devices and entities will appear automatically.
 
 ---
 
-### Step 3 (Optional & Recommended): Home Assistant MQTT Discovery Bridge
+## HTTP Status & Control API (`:8765`)
 
-If you have SmartThings appliances (Washer, Dryer, Refrigerator, Range, Air Quality Monitor, Door Locks, Plugs), you can expose them directly to Home Assistant as **native entities with zero custom code** using the built-in Home Assistant MQTT Discovery Bridge!
-
-1. Edit `docker-compose.yml` to specify your MQTT broker:
-   ```yaml
-   services:
-     smartthings-pat-rotator:
-       # ...
-       environment:
-         - PYTHONUNBUFFERED=1
-         - MQTT_HOST=192.168.1.50          # IP of your Home Assistant / Mosquitto broker
-         # - MQTT_PORT=1883
-         # - MQTT_USER=homeassistant
-         # - MQTT_PASSWORD=secret
-   ```
-2. Restart the rotator:
-   ```bash
-   docker compose up -d
-   ```
-3. Open Home Assistant:
-   - Navigate to **Settings** > **Devices & Services** > **MQTT**.
-   - Your SmartThings devices and appliances will **automatically appear** with all their sensors (PM2.5, Washer cycle state, Dryer mode, Refrigerator cooler/freezer temperatures, Front Door lock, switch controls) organized neatly under their device cards!
-
----
-
-### Step 4: Install the HACS Integration (For standard REST devices)
-
-1. In Home Assistant, open **HACS** > **Integrations**.
-2. Click the top-right menu (3 dots) > **Custom repositories**.
-3. Add repository URL:
-   ```text
-   https://github.com/willyzha/smartthings-pat-refresher
-   ```
-   Category: **Integration**.
-4. Download **SmartThings Refresher** and restart Home Assistant.
-5. Navigate to **Settings** > **Devices & Services** > **Add Integration**.
-6. Search for **SmartThings Refresher**.
-7. Enter the Rotator URL:
-   ```text
-   http://smartthings-pat-rotator:8765
-   ```
-   *(Or `http://<your-host-ip>:8765` if Home Assistant is running in host networking mode)*.
-8. Click **Submit**!
-
-Home Assistant connects to the rotator, retrieves the active token, discovers all your devices across all 19 native Home Assistant platforms, and keeps them continuously refreshed without ever needing a manual token or paying Samsung's developer fee.
-
----
-
-## Verifying the Deployment
-
-You can check your rotator container at any time:
-
-```bash
-# Check container health and time remaining on active PAT
-curl http://localhost:8765/health
-
-# Output:
-# {"status": "healthy", "token_available": true, "hours_left": 24.0, "expiring_soon": false}
-
-# View current token
-curl http://localhost:8765/token
-
-# Trigger a manual on-demand token rotation
-curl -X POST http://localhost:8765/rotate
-
-# Test device querying via transparent proxy
-curl http://localhost:8765/v1/devices
-
-# Check 30-day dashboard session health & MQTT bridge status
-curl http://localhost:8765/dashboard/health
-
-# List all discovered SmartThings appliances and devices
-curl http://localhost:8765/dashboard/devices
-
-# Inspect real-time status of a specific device (e.g. Washer or Lock)
-curl http://localhost:8765/dashboard/devices/<DEVICE_ID>/status
-
-# Send an on/off command to a switch via dashboard Socket.IO
-curl -X POST http://localhost:8765/dashboard/devices/<DEVICE_ID>/command \
-  -H "Content-Type: application/json" \
-  -d '{"capability": "switch", "command": "on"}'
-```
-
----
-
-## Moving Between Servers (Headless Migration)
-
-To move this setup to a headless server (e.g., Unraid, Proxmox, TrueNAS, Raspberry Pi):
-1. Clone the repository on your headless server.
-2. Copy the `data/cookies.txt` (or `data/storage_state.json`) file from your initial machine to `data/` on the target server.
-3. Run `docker compose up -d`.
-4. Point Home Assistant to `http://<headless-server-ip>:8765`.
-
----
-
-## Non-Vendored Wrapper Architecture
-
-Unlike integrations that copy or vendor third-party libraries and entity platforms, `smartthings_refresher` is a lightweight wrapper that dynamically binds to Home Assistant's built-in `smartthings` platforms and `pysmartthings`:
-- **Zero Vendored Code**: Delegates entity setup directly to Home Assistant's core platforms (`switch`, `light`, `sensor`, `binary_sensor`, `climate`, `cover`, `fan`, `lock`, `media_player`, `number`, `scene`, `select`, `time`, `update`, `vacuum`, `valve`, `water_heater`).
-- **Always Up-to-Date**: Automatically inherits all official Home Assistant device updates, capability additions, and bugfixes.
-- **Independent Domain**: Runs as domain `smartthings_refresher` so it safely coexists alongside the built-in integration.
-
----
-
-## Supported Home Assistant Platforms
-
-- 💡 **Lights**: Dimmers and bulbs with 0–100% to 0–255 brightness scaling.
-- 🔌 **Switches**: Smart plugs, outlets, and wall switches.
-- 🌡️ **Sensors**: Temperature (°C/°F), humidity (%), battery (%), power (W), energy (kWh), illuminance (lx).
-- 🚪 **Binary Sensors**: Motion, contact (doors/windows), moisture (leaks), presence, smoke.
-- ❄️ **Climate**: Thermostat mode control (Heat/Cool/Auto/Off) and heating/cooling setpoints.
-- 🔒 **Locks**: Smart door locks with lock/unlock control and state reporting.
-- 🪟 **Covers**: Blinds, shades, and garage doors.
-- 🌀 **Fans**: Speed and power control.
-- 📺 **Media Players**: Volume, playback, and source selection.
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/health` | `GET` | Service, WebSocket, session, and MQTT bridge health |
+| `/dashboard/health` | `GET` | Detailed WebSocket connection, device count, and cookie expiry info |
+| `/dashboard/devices` | `GET` | List all discovered SmartThings devices |
+| `/dashboard/devices/{device_id}/status` | `GET` | Live attributes, units, flat state, and online health for a device |
+| `/dashboard/devices/{device_id}/command` | `POST` | Send a control command (`{"capability": "switch", "command": "on"}`) |
 
 ---
 
 ## Development & Testing
 
 ```bash
-# Run unit tests
+pip install -e ".[dev]"
+ruff check smartthings_mqtt/ tests/
+ruff format --check smartthings_mqtt/ tests/
 pytest -v
-
-# Run linter
-ruff check .
 ```
 
 ---

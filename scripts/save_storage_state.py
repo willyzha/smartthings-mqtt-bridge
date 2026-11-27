@@ -1,8 +1,8 @@
-"""Interactive helper to capture and save Playwright storage_state.json for headless deployments.
+"""Interactive helper to capture and save storage_state.json for headless deployments.
 
 Launches official Google Chrome on the desktop display without automation flags (avoiding Akamai bot
-detection), connects via Chrome DevTools Protocol (CDP), and extracts in-memory session cookies the
-instant authentication completes.
+detection), connects via Chrome DevTools Protocol (CDP), and extracts the my.smartthings.com
+session cookies (including the 30-day cake_session cookie) once authentication completes.
 """
 
 from __future__ import annotations
@@ -22,11 +22,10 @@ _LOGGER = logging.getLogger("save_storage_state")
 DATA_DIR = Path("data")
 SESSION_DIR = DATA_DIR / "session"
 STORAGE_STATE_FILE = DATA_DIR / "storage_state.json"
-COOKIES_FILE = DATA_DIR / "cookies.txt"
 
 
 def find_chrome_binary() -> str:
-    """Find installed Google Chrome binary."""
+    """Find installed Google Chrome or Chromium binary."""
     candidates = [
         "/opt/google/chrome/chrome",
         shutil.which("google-chrome"),
@@ -46,17 +45,16 @@ async def main() -> None:
 
     chrome_bin = find_chrome_binary()
     print("\n" + "=" * 65)
-    print("  SmartThings Session Capturer (Official Chrome + CDP)")
+    print("  SmartThings Web Session Capturer (Official Chrome + CDP)")
     print("=" * 65)
     print("Using Chrome:", chrome_bin)
     print("Opening Google Chrome on your display...")
-    print("1. Sign in to your Samsung Account.")
-    print("2. Complete 2-Step Verification on your phone.")
-    print("3. As soon as the 'Personal Access Tokens' page loads,")
-    print("   this script will automatically extract the session and close Chrome!")
+    print("1. Sign in to your Samsung Account on my.smartthings.com.")
+    print("2. Complete 2-Step Verification on your phone if prompted.")
+    print("3. Once your SmartThings devices load, this script will save")
+    print(f"   {STORAGE_STATE_FILE} and close Chrome automatically!")
     print("=" * 65 + "\n")
 
-    # Launch official Chrome with remote debugging on port 9222
     env = os.environ.copy()
     env.setdefault("DISPLAY", ":0.0")
     proc = subprocess.Popen(
@@ -67,12 +65,11 @@ async def main() -> None:
             "--remote-debugging-address=0.0.0.0",
             "--no-first-run",
             "--no-default-browser-check",
-            "https://account.smartthings.com/tokens",
+            "https://my.smartthings.com",
         ],
         env=env,
     )
 
-    # Wait for Chrome DevTools port to open
     await asyncio.sleep(2.5)
 
     try:
@@ -80,37 +77,30 @@ async def main() -> None:
             browser = await p.chromium.connect_over_cdp("http://127.0.0.1:9222")
             context = browser.contexts[0]
 
-            print("Waiting for you to sign in and reach the tokens dashboard...")
+            print("Waiting for my.smartthings.com session cookie (cake_session)...")
             saved = False
 
-            for _ in range(600):  # Wait up to 10 minutes
+            for _ in range(600):
                 if proc.poll() is not None:
                     print("\n[INFO] Chrome was closed.")
                     break
 
                 for page in context.pages:
                     url = page.url
-                    if "account.smartthings.com/tokens" in url:
+                    if (
+                        "my.smartthings.com" in url
+                        and "signin" not in url.lower()
+                        and "login" not in url.lower()
+                    ):
                         try:
-                            content = await page.content()
-                            if "Generate new token" in content:
-                                print("\n[SUCCESS] Detected Personal Access Tokens dashboard!")
-
-                                # 1. Extract and save storage state (cookies + localStorage)
+                            cookies = await context.cookies(["https://my.smartthings.com"])
+                            if any(c.get("name") == "cake_session" for c in cookies):
                                 await context.storage_state(path=str(STORAGE_STATE_FILE))
-                                print(f"Saved portable session state to: {STORAGE_STATE_FILE}")
-
-                                # 2. Extract in-memory SmartThings cookies
-                                cookies = await context.cookies(["https://account.smartthings.com"])
-                                if cookies:
-                                    cookie_header = "; ".join(
-                                        f"{c['name']}={c['value']}" for c in cookies
-                                    )
-                                    COOKIES_FILE.write_text(cookie_header + "\n", encoding="utf-8")
-                                    print(
-                                        f"Extracted {len(cookies)} live cookies to: {COOKIES_FILE}"
-                                    )
-
+                                STORAGE_STATE_FILE.chmod(0o600)
+                                print(
+                                    f"\n[SUCCESS] Captured my.smartthings.com session to "
+                                    f"{STORAGE_STATE_FILE}"
+                                )
                                 saved = True
                                 break
                         except Exception:
@@ -120,9 +110,7 @@ async def main() -> None:
                     break
                 await asyncio.sleep(1)
 
-            if saved:
-                print("\n[SUCCESS] All credentials captured successfully! Closing browser...")
-            else:
+            if not saved:
                 print("\n[WARNING] Sign-in was not completed before window closed.")
 
             await browser.close()

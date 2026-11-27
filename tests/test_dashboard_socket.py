@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from rotator.dashboard import DashboardAuthError, SmartThingsDashboardClient
+from smartthings_mqtt.dashboard import (
+    DashboardAuthError,
+    SmartThingsDashboardClient,
+    parse_cookies_to_storage_state,
+)
 
 
 def test_extract_cookies_missing_file(tmp_path):
@@ -202,3 +206,33 @@ async def test_async_send_command():
     )
     # Check optimistic update
     assert client.device_status["dev-switch"]["switch"]["value"] == "on"
+
+
+def test_parse_cookies_cookie_editor_json_and_raw_header(tmp_path):
+    # Cookie-Editor JSON array with expirationDate
+    cookie_editor_json = json.dumps(
+        [
+            {"name": "cake_session", "value": "cake_123", "expirationDate": 1800000123.5},
+            {"name": "sa_did", "value": "did_456"},
+        ]
+    )
+    parsed = parse_cookies_to_storage_state(cookie_editor_json)
+    assert len(parsed["cookies"]) == 2
+    assert parsed["cookies"][0]["expires"] == 1800000123.5
+
+    state_file = tmp_path / "cookie_editor.json"
+    state_file.write_text(cookie_editor_json, encoding="utf-8")
+    client = SmartThingsDashboardClient(storage_state_file=state_file)
+    cookie_str, cake_exp = client._extract_cookies_and_expiry()
+    assert "cake_session=cake_123" in cookie_str
+    assert "sa_did=did_456" in cookie_str
+    assert cake_exp == 1800000123.5
+
+    # Raw Cookie header string
+    header_file = tmp_path / "cookie_header.txt"
+    header_file.write_text("cake_session=raw_cake; other=abc", encoding="utf-8")
+    client2 = SmartThingsDashboardClient(storage_state_file=header_file)
+    cookie_str2, cake_exp2 = client2._extract_cookies_and_expiry()
+    assert "cake_session=raw_cake" in cookie_str2
+    assert "other=abc" in cookie_str2
+    assert cake_exp2 == 0.0

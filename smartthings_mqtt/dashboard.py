@@ -33,6 +33,63 @@ class DashboardAuthError(DashboardError):
     """Authentication failed or session expired."""
 
 
+def parse_cookies_to_storage_state(raw_input: str) -> dict[str, Any]:
+    """Normalize storage_state, Cookie-Editor JSON, or Cookie header into storage_state."""
+    raw = raw_input.strip()
+    if not raw:
+        raise DashboardAuthError("Cookie input is empty.")
+
+    cookies: list[dict[str, Any]] = []
+
+    if raw.startswith("{") or raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except Exception as err:
+            raise DashboardAuthError(f"Could not parse cookie JSON: {err}") from err
+
+        if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+            raw_list = parsed["cookies"]
+        elif isinstance(parsed, list):
+            raw_list = parsed
+        elif isinstance(parsed, dict) and "name" in parsed and "value" in parsed:
+            raw_list = [parsed]
+        else:
+            raise DashboardAuthError("Unrecognized JSON cookie structure.")
+
+        for c in raw_list:
+            if not isinstance(c, dict):
+                continue
+            name = c.get("name")
+            value = c.get("value")
+            if not name or value is None:
+                continue
+            entry: dict[str, Any] = {
+                "name": str(name).strip(),
+                "value": str(value).strip(),
+            }
+            if "expires" in c and c["expires"] is not None:
+                entry["expires"] = float(c["expires"])
+            elif "expirationDate" in c and c["expirationDate"] is not None:
+                entry["expires"] = float(c["expirationDate"])
+            if "domain" in c:
+                entry["domain"] = c["domain"]
+            if "path" in c:
+                entry["path"] = c["path"]
+            cookies.append(entry)
+    else:
+        for item in raw.split(";"):
+            if "=" in item:
+                k, v = item.strip().split("=", 1)
+                k_clean = k.strip()
+                if k_clean:
+                    cookies.append({"name": k_clean, "value": v.strip()})
+
+    if not cookies:
+        raise DashboardAuthError("No valid cookies found in input.")
+
+    return {"cookies": cookies}
+
+
 class SmartThingsDashboardClient:
     """Maintains a persistent FeathersJS Socket.IO connection to my.smartthings.com."""
 
@@ -115,19 +172,23 @@ class SmartThingsDashboardClient:
             raise DashboardAuthError(f"Session file not found: {self.storage_state_file}")
 
         try:
-            state = json.loads(self.storage_state_file.read_text(encoding="utf-8"))
+            state = parse_cookies_to_storage_state(
+                self.storage_state_file.read_text(encoding="utf-8")
+            )
             cookies = state.get("cookies", [])
             cake_exp = 0.0
             cookie_parts = []
             for c in cookies:
                 cookie_parts.append(f"{c['name']}={c['value']}")
                 if c.get("name") == "cake_session":
-                    exp = c.get("expires", 0)
-                    if exp > 0:
+                    exp = c.get("expires") or c.get("expirationDate") or 0
+                    if float(exp) > 0:
                         cake_exp = float(exp)
 
             self._cake_expires = cake_exp
             return "; ".join(cookie_parts), cake_exp
+        except DashboardAuthError:
+            raise
         except Exception as err:
             raise DashboardAuthError(f"Failed to read storage state: {err}") from err
 

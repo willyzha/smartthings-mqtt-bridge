@@ -21,12 +21,12 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -e ".[dev]" pytest-aiohttp pysmartthings
+        run: pip install -e ".[dev]"
 
       - name: Run linter and tests
         run: |
-          ruff check rotator/ tests/
-          ruff format --check rotator/ tests/
+          ruff check smartthings_mqtt/ tests/
+          ruff format --check smartthings_mqtt/ tests/
           pytest -v
 
   docker:

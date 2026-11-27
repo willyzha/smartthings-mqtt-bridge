@@ -1,17 +1,16 @@
 services:
-  smartthings-pat-rotator:
+  smartthings-mqtt-bridge:
     build: .
     image: ghcr.io/willyzha/smartthings-pat-refresher:latest
-    container_name: smartthings-pat-rotator
+    container_name: smartthings-mqtt-bridge
     restart: unless-stopped
     ports:
       - "8765:8765"
     volumes:
-      # Mount the data folder containing the 1-time authenticated session
+      # Mount the data folder containing the authenticated my.smartthings.com session
       - ./data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
-      - ENABLE_PAT_ROTATION=false
       # Home Assistant MQTT Discovery Bridge:
       - MQTT_HOST=192.168.1.10
       - MQTT_PORT=1883
@@ -19,13 +18,3 @@ services:
       # - MQTT_PASSWORD=your_mqtt_password
       - MQTT_TOPIC_PREFIX=smartthings
       - MQTT_DISCOVERY_PREFIX=homeassistant
-
-  # Home Assistant example (if running together on the same Docker network):
-  # homeassistant:
-  #   image: ghcr.io/home-assistant/home-assistant:stable
-  #   container_name: homeassistant
-  #   restart: unless-stopped
-  #   volumes:
-  #     - /path/to/ha/config:/config
-  #   ports:
-  #     - "8123:8123"

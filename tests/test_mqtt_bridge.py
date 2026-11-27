@@ -7,8 +7,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rotator.dashboard import SmartThingsDashboardClient
-from rotator.mqtt_bridge import SmartThingsMQTTBridge, _clean_entity_name, _normalize_unit
+from smartthings_mqtt.dashboard import SmartThingsDashboardClient
+from smartthings_mqtt.mqtt_bridge import (
+    SmartThingsMQTTBridge,
+    _clean_entity_name,
+    _normalize_unit,
+)
 
 
 @pytest.mark.asyncio

@@ -8,19 +8,17 @@ WORKDIR /app
 
 # Copy project definitions
 COPY pyproject.toml README.md ./
-COPY rotator/ ./rotator/
+COPY smartthings_mqtt/ ./smartthings_mqtt/
 
-# Install lightweight runtime dependencies (no Playwright/Chromium needed for Dashboard/MQTT mode)
+# Install lightweight runtime dependencies
 RUN pip install --no-cache-dir .
 
-# Default to Dashboard/MQTT mode (no headless browser in slim image)
-ENV PYTHONUNBUFFERED=1 \
-    ENABLE_PAT_ROTATION=false
+ENV PYTHONUNBUFFERED=1
 
-# Expose HTTP status/control server port
+# Expose HTTP status & control server port
 EXPOSE 8765
 
 # Volume mount for authenticated session (storage_state.json)
 VOLUME ["/app/data"]
 
-CMD ["smartthings-pat-rotator", "serve", "--host", "0.0.0.0", "--port", "8765", "--interval", "20"]
+CMD ["smartthings-mqtt-bridge", "serve", "--host", "0.0.0.0", "--port", "8765"]

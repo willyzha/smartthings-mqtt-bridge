@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="SmartThings MQTT Bridge Logo" width="160" />
+</p>
+
 # SmartThings Web-to-MQTT Bridge
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -70,6 +74,7 @@ Sign in when Chrome opens; once `my.smartthings.com` loads with `cake_session`, 
 #### Option A: Unraid Docker Tab
 
 - **Repository:** `ghcr.io/willyzha/smartthings-mqtt-bridge:latest`
+- **Icon URL:** `https://raw.githubusercontent.com/willyzha/smartthings-mqtt-bridge/main/assets/logo.png`
 - **Network Type:** `Bridge` (or custom network with access to your MQTT broker)
 - **Port:** `8765` → `8765` (`TCP`)
 - **Path:** `/app/data` → `/mnt/user/appdata/smartthings-pat-rotator/data` (`Read/Write`)

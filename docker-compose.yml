@@ -1,7 +1,7 @@
 services:
   smartthings-mqtt-bridge:
     build: .
-    image: ghcr.io/willyzha/smartthings-pat-refresher:latest
+    image: ghcr.io/willyzha/smartthings-mqtt-bridge:latest
     container_name: smartthings-mqtt-bridge
     restart: unless-stopped
     ports:

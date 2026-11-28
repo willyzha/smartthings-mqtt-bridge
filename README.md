@@ -31,7 +31,7 @@ flowchart LR
 - **Real-time WebSocket push + 60s safety-net poll**: Connects directly to `my.smartthings.com`'s Socket.IO feed (`api/subscription DEVICE_EVENT`) for instant state updates, plus a 60-second fallback poll.
 - **Native Home Assistant MQTT Discovery**: Publishes clean `has_entity_name: true` configs, dynamically resolves native device units (`°C`, `°F`, `ppm`, `%`, `µg/m³`), and supports bidirectional control (`switch`, `lock`).
 - **Auto-extending 30-day session**: Periodically calls `api/auth.create` (`extend: true`) over the active WebSocket connection.
-- **Lightweight Docker image**: Built on `python:3.12-slim` (~210 MB, multi-arch `amd64`/`arm64`) published to `ghcr.io/willyzha/smartthings-pat-refresher:latest`.
+- **Lightweight Docker image**: Built on `python:3.12-slim` (~210 MB, multi-arch `amd64`/`arm64`) published to `ghcr.io/willyzha/smartthings-mqtt-bridge:latest`.
 
 ---
 
@@ -50,7 +50,7 @@ You only need your browser session cookies saved in `data/storage_state.json`. C
 3. Import into `data/storage_state.json`:
    ```bash
    docker run --rm -i -v /path/to/data:/app/data \
-     ghcr.io/willyzha/smartthings-pat-refresher:latest \
+     ghcr.io/willyzha/smartthings-mqtt-bridge:latest \
      smartthings-mqtt-bridge import-cookies
    # Paste your JSON or Cookie header string, then press Enter and Ctrl+D
    ```
@@ -69,7 +69,7 @@ Sign in when Chrome opens; once `my.smartthings.com` loads with `cake_session`, 
 
 #### Option A: Unraid Docker Tab
 
-- **Repository:** `ghcr.io/willyzha/smartthings-pat-refresher:latest`
+- **Repository:** `ghcr.io/willyzha/smartthings-mqtt-bridge:latest`
 - **Network Type:** `Bridge` (or custom network with access to your MQTT broker)
 - **Port:** `8765` → `8765` (`TCP`)
 - **Path:** `/app/data` → `/mnt/user/appdata/smartthings-pat-rotator/data` (`Read/Write`)
@@ -86,7 +86,7 @@ Sign in when Chrome opens; once `my.smartthings.com` loads with `cake_session`, 
 ```yaml
 services:
   smartthings-mqtt-bridge:
-    image: ghcr.io/willyzha/smartthings-pat-refresher:latest
+    image: ghcr.io/willyzha/smartthings-mqtt-bridge:latest
     container_name: smartthings-mqtt-bridge
     restart: unless-stopped
     ports:

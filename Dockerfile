@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-LABEL org.opencontainers.image.source="https://github.com/willyzha/smartthings-pat-refresher"
+LABEL org.opencontainers.image.source="https://github.com/willyzha/smartthings-mqtt-bridge"
 LABEL org.opencontainers.image.description="SmartThings Dashboard WebSocket & Home Assistant MQTT Discovery Bridge"
 LABEL org.opencontainers.image.licenses="MIT"
 

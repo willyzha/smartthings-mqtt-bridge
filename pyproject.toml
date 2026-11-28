@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "smartthings-pat-refresher"
+name = "smartthings-mqtt-bridge"
 version = "2.0.0"
 description = "SmartThings my.smartthings.com WebSocket to Home Assistant MQTT Discovery bridge"
 readme = "README.md"

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -215,3 +216,172 @@ async def test_mqtt_discovery_air_quality_dynamic_units():
     assert co2_conf["state_class"] == "measurement"
     assert co2_conf["has_entity_name"] is True
     assert co2_conf["name"] == "Carbon Dioxide"
+
+
+@pytest.mark.asyncio
+async def test_ha_status_online_republishes_discovery():
+    dashboard = SmartThingsDashboardClient()
+    dashboard.devices["dev-1"] = {
+        "deviceId": "dev-1",
+        "name": "ALPSTUGA",
+        "capabilities": ["temperatureMeasurement"],
+    }
+    dashboard.device_status["dev-1"] = {
+        "temperature": {"value": 21.5, "unit": "C"},
+    }
+
+    bridge = SmartThingsMQTTBridge(
+        dashboard_client=dashboard,
+        mqtt_host="127.0.0.1",
+        topic_prefix="smartthings",
+        discovery_prefix="homeassistant",
+    )
+
+    published = []
+
+    async def mock_publish(topic, payload, retain=False, qos=0):
+        published.append((topic, payload, retain))
+
+    bridge._safe_publish = mock_publish
+    bridge._connected = True
+    bridge._client = MagicMock()
+
+    await bridge._publish_all_discoveries_and_states(force_discovery=True)
+    assert "dev-1_temperature" in bridge._discovered_entities
+    published.clear()
+
+    # "offline" should NOT trigger discovery republish
+    offline_msg = MagicMock()
+    offline_msg.topic = "homeassistant/status"
+    offline_msg.payload = b"offline"
+    await bridge._handle_mqtt_message(offline_msg)
+    assert published == []
+
+    # "online" birth message MUST republish bridge status, discovery config, and state
+    online_msg = MagicMock()
+    online_msg.topic = "homeassistant/status"
+    online_msg.payload = b"online"
+    await bridge._handle_mqtt_message(online_msg)
+
+    topics = [t for t, _, _ in published]
+    assert "smartthings/status" in topics
+    assert any(t.startswith("homeassistant/sensor/") and t.endswith("/config") for t in topics)
+    assert "smartthings/dev-1/state" in topics
+
+
+@pytest.mark.asyncio
+async def test_publish_all_force_discovery_on_reconnect():
+    dashboard = SmartThingsDashboardClient()
+    dashboard.devices["dev-1"] = {
+        "deviceId": "dev-1",
+        "name": "Washer",
+        "capabilities": ["washerJobState"],
+    }
+    dashboard.device_status["dev-1"] = {
+        "washerJobState": {"value": "stop"},
+    }
+
+    bridge = SmartThingsMQTTBridge(dashboard_client=dashboard, mqtt_host="127.0.0.1")
+    published = []
+
+    async def mock_publish(topic, payload, retain=False, qos=0):
+        published.append((topic, payload))
+
+    bridge._safe_publish = mock_publish
+    bridge._connected = True
+    bridge._client = MagicMock()
+
+    await bridge._publish_all_discoveries_and_states(force_discovery=True)
+    assert any("config" in t for t, _ in published)
+    published.clear()
+
+    # Without force_discovery, discovery config is skipped (already discovered)
+    await bridge._publish_all_discoveries_and_states(force_discovery=False)
+    assert not any("config" in t for t, _ in published)
+    assert any(t == "smartthings/dev-1/state" for t, _ in published)
+    published.clear()
+
+    # With force_discovery=True, discovery config + state are both re-published
+    await bridge._publish_all_discoveries_and_states(force_discovery=True)
+    assert any("config" in t for t, _ in published)
+    assert any(t == "smartthings/dev-1/state" for t, _ in published)
+
+
+@pytest.mark.asyncio
+async def test_run_loop_subscribes_ha_status_and_republishes_on_reconnect():
+    dashboard = SmartThingsDashboardClient()
+    dashboard.devices["dev-1"] = {
+        "deviceId": "dev-1",
+        "name": "ALPSTUGA",
+        "capabilities": ["temperatureMeasurement"],
+    }
+    dashboard.device_status["dev-1"] = {
+        "temperature": {"value": 20.0, "unit": "C"},
+    }
+
+    bridge = SmartThingsMQTTBridge(
+        dashboard_client=dashboard,
+        mqtt_host="127.0.0.1",
+        topic_prefix="smartthings",
+        discovery_prefix="homeassistant",
+    )
+    bridge._running = True
+
+    subscriptions = []
+    published = []
+    connect_attempts = 0
+
+    class FakeMessages:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.attempt == 1:
+                raise RuntimeError("simulated MQTT disconnect")
+            bridge._running = False
+            raise StopAsyncIteration
+
+    class FakeClient:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def subscribe(self, topic: str) -> None:
+            subscriptions.append(topic)
+
+        async def publish(self, topic: str, payload: str, retain: bool = False, qos: int = 0):
+            published.append((topic, payload, retain))
+
+        @property
+        def messages(self):
+            return FakeMessages(self.attempt)
+
+    def client_factory(*args, **kwargs):
+        nonlocal connect_attempts
+        connect_attempts += 1
+        return FakeClient(connect_attempts)
+
+    with (
+        patch("smartthings_mqtt.mqtt_bridge.aiomqtt.Client", side_effect=client_factory),
+        patch("smartthings_mqtt.mqtt_bridge.asyncio.sleep", new=AsyncMock()),
+    ):
+        await asyncio.wait_for(bridge._run_loop(), timeout=5.0)
+
+    assert connect_attempts == 2
+    assert subscriptions.count("smartthings/+/+/set") == 2
+    assert subscriptions.count("homeassistant/status") == 2
+    assert published.count(("smartthings/status", "online", True)) == 2
+    discovery_publishes = [
+        t
+        for t, _, _ in published
+        if t.startswith("homeassistant/sensor/") and t.endswith("/config")
+    ]
+    assert len(discovery_publishes) == 2

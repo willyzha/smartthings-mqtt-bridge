@@ -517,16 +517,38 @@ class SmartThingsMQTTBridge:
             await self._safe_publish(disc_topic, json.dumps(config), retain=True)
             self._discovered_entities.add(entity_id)
 
-    async def _publish_all_discoveries_and_states(self) -> None:
+    async def _publish_all_discoveries_and_states(self, force_discovery: bool = False) -> None:
         """Publish discovery and state for all currently known devices."""
+        if force_discovery:
+            self._discovered_entities.clear()
         for dev_id in list(self.dashboard_client.devices.keys()):
             flat_state = self.dashboard_client.get_device_flat_state(dev_id)
             await self._sync_device(dev_id, flat_state)
 
     async def _handle_mqtt_message(self, message: aiomqtt.Message) -> None:
-        """Handle incoming command messages from Home Assistant on smartthings/+/+/set."""
+        """Handle Home Assistant birth status and incoming device command messages."""
         try:
             topic_str = str(message.topic)
+            raw_payload = message.payload
+            if isinstance(raw_payload, (bytes, bytearray)):
+                payload_str = raw_payload.decode("utf-8").strip()
+            elif raw_payload:
+                payload_str = str(raw_payload).strip()
+            else:
+                payload_str = ""
+
+            ha_status_topic = f"{self.discovery_prefix}/status"
+            if topic_str == ha_status_topic:
+                if payload_str.lower() == "online":
+                    _LOGGER.info(
+                        "Home Assistant birth detected (%s=online); "
+                        "re-publishing discovery and states.",
+                        ha_status_topic,
+                    )
+                    await self._safe_publish(f"{self.topic_prefix}/status", "online", retain=True)
+                    await self._publish_all_discoveries_and_states(force_discovery=True)
+                return
+
             parts = topic_str.split("/")
             # Expected format: <topic_prefix>/<device_id>/<capability>/set
             if len(parts) < 4 or parts[-1] != "set":
@@ -534,7 +556,6 @@ class SmartThingsMQTTBridge:
 
             device_id = parts[1]
             capability = parts[2]
-            payload_str = message.payload.decode("utf-8").strip() if message.payload else ""
 
             _LOGGER.info(
                 "Received MQTT command for %s.%s: '%s'", device_id, capability, payload_str
@@ -594,13 +615,17 @@ class SmartThingsMQTTBridge:
                     # Publish online status
                     await client.publish(f"{self.topic_prefix}/status", "online", retain=True)
 
-                    # Subscribe to command topics
+                    # Subscribe to command topics and Home Assistant birth status
                     cmd_topic = f"{self.topic_prefix}/+/+/set"
                     await client.subscribe(cmd_topic)
                     _LOGGER.info("Subscribed to MQTT command topic: %s", cmd_topic)
 
-                    # Publish discovery and initial states
-                    await self._publish_all_discoveries_and_states()
+                    ha_status_topic = f"{self.discovery_prefix}/status"
+                    await client.subscribe(ha_status_topic)
+                    _LOGGER.info("Subscribed to Home Assistant status topic: %s", ha_status_topic)
+
+                    # Publish discovery and initial states (re-discover on every connect)
+                    await self._publish_all_discoveries_and_states(force_discovery=True)
 
                     # Message loop
                     async for message in client.messages:

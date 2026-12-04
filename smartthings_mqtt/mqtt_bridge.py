@@ -549,6 +549,16 @@ class SmartThingsMQTTBridge:
                     await self._publish_all_discoveries_and_states(force_discovery=True)
                 return
 
+            own_status_topic = f"{self.topic_prefix}/status"
+            if topic_str == own_status_topic:
+                if payload_str.lower() == "offline" and self.is_connected:
+                    _LOGGER.warning(
+                        "Received stale 'offline' on %s while connected; re-publishing 'online'.",
+                        own_status_topic,
+                    )
+                    await self._safe_publish(own_status_topic, "online", retain=True)
+                return
+
             parts = topic_str.split("/")
             # Expected format: <topic_prefix>/<device_id>/<capability>/set
             if len(parts) < 4 or parts[-1] != "set":
@@ -606,6 +616,7 @@ class SmartThingsMQTTBridge:
                     port=self.port,
                     username=self.username,
                     password=self.password,
+                    identifier="smartthings-mqtt-bridge",
                     will=will,
                 ) as client:
                     self._client = client
@@ -623,6 +634,10 @@ class SmartThingsMQTTBridge:
                     ha_status_topic = f"{self.discovery_prefix}/status"
                     await client.subscribe(ha_status_topic)
                     _LOGGER.info("Subscribed to Home Assistant status topic: %s", ha_status_topic)
+
+                    own_status_topic = f"{self.topic_prefix}/status"
+                    await client.subscribe(own_status_topic)
+                    _LOGGER.info("Subscribed to bridge availability topic: %s", own_status_topic)
 
                     # Publish discovery and initial states (re-discover on every connect)
                     await self._publish_all_discoveries_and_states(force_discovery=True)

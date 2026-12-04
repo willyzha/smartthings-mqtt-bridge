@@ -329,6 +329,7 @@ async def test_run_loop_subscribes_ha_status_and_republishes_on_reconnect():
 
     subscriptions = []
     published = []
+    client_kwargs_list = []
     connect_attempts = 0
 
     class FakeMessages:
@@ -367,6 +368,7 @@ async def test_run_loop_subscribes_ha_status_and_republishes_on_reconnect():
     def client_factory(*args, **kwargs):
         nonlocal connect_attempts
         connect_attempts += 1
+        client_kwargs_list.append(kwargs)
         return FakeClient(connect_attempts)
 
     with (
@@ -376,8 +378,13 @@ async def test_run_loop_subscribes_ha_status_and_republishes_on_reconnect():
         await asyncio.wait_for(bridge._run_loop(), timeout=5.0)
 
     assert connect_attempts == 2
+    assert [kw["identifier"] for kw in client_kwargs_list] == [
+        "smartthings-mqtt-bridge",
+        "smartthings-mqtt-bridge",
+    ]
     assert subscriptions.count("smartthings/+/+/set") == 2
     assert subscriptions.count("homeassistant/status") == 2
+    assert subscriptions.count("smartthings/status") == 2
     assert published.count(("smartthings/status", "online", True)) == 2
     discovery_publishes = [
         t
@@ -385,3 +392,42 @@ async def test_run_loop_subscribes_ha_status_and_republishes_on_reconnect():
         if t.startswith("homeassistant/sensor/") and t.endswith("/config")
     ]
     assert len(discovery_publishes) == 2
+
+
+@pytest.mark.asyncio
+async def test_own_status_offline_republishes_online():
+    dashboard = SmartThingsDashboardClient()
+    bridge = SmartThingsMQTTBridge(
+        dashboard_client=dashboard,
+        mqtt_host="127.0.0.1",
+        topic_prefix="smartthings",
+    )
+
+    published = []
+
+    async def mock_publish(topic, payload, retain=False, qos=0):
+        published.append((topic, payload, retain))
+
+    bridge._safe_publish = mock_publish
+    bridge._connected = True
+    bridge._client = MagicMock()
+
+    # Normal "online" message should not trigger another publish
+    online_msg = MagicMock()
+    online_msg.topic = "smartthings/status"
+    online_msg.payload = b"online"
+    await bridge._handle_mqtt_message(online_msg)
+    assert published == []
+
+    # Stale "offline" LWT while connected should immediately self-heal back to "online"
+    offline_msg = MagicMock()
+    offline_msg.topic = "smartthings/status"
+    offline_msg.payload = b"offline"
+    await bridge._handle_mqtt_message(offline_msg)
+    assert published == [("smartthings/status", "online", True)]
+
+    # If disconnected, do not republish "online"
+    published.clear()
+    bridge._connected = False
+    await bridge._handle_mqtt_message(offline_msg)
+    assert published == []

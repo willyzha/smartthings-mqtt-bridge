@@ -9,9 +9,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +25,9 @@ from .const import DEFAULT_STORAGE_STATE_FILE
 _LOGGER = logging.getLogger(__name__)
 
 DASHBOARD_URL = "https://my.smartthings.com/location"
+AUTH_URL = "https://my.smartthings.com/api/auth"
 WS_BASE_URL = "wss://my.smartthings.com/socket.io/"
+SESSION_EXPIRING_SOON_DAYS = 3.0
 
 
 class DashboardError(Exception):
@@ -103,11 +108,13 @@ class SmartThingsDashboardClient:
         self._listeners: list[Callable[[str, dict[str, Any]], Any]] = []
         if on_event:
             self._listeners.append(on_event)
+        self._status_listeners: list[Callable[[dict[str, Any]], Any]] = []
         self._running = False
         self._connected = False
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._session: aiohttp.ClientSession | None = None
         self._task: asyncio.Task[None] | None = None
+        self._reconnect_event = asyncio.Event()
         self._msg_id = 0
 
         # Cached data
@@ -117,6 +124,9 @@ class SmartThingsDashboardClient:
         self.device_health: dict[str, str] = {}
         self._pending_responses: dict[int, asyncio.Future[Any]] = {}
         self._cake_expires: float = 0.0
+        self._last_error: str | None = None
+        self._last_csrf_token: str | None = None
+        self._last_cookie_str: str = ""
 
     @property
     def is_connected(self) -> bool:
@@ -126,14 +136,50 @@ class SmartThingsDashboardClient:
         """Return status metrics for the dashboard connection."""
         now = time.time()
         days_left = max(0.0, (self._cake_expires - now) / 86400) if self._cake_expires else 0.0
+        session_valid = days_left > 0 or self._connected
+        expiring_soon = (not session_valid) or (
+            self._cake_expires > 0 and days_left <= SESSION_EXPIRING_SOON_DAYS
+        )
+        expires_iso = (
+            datetime.fromtimestamp(self._cake_expires, tz=timezone.utc).isoformat()
+            if self._cake_expires > 0
+            else None
+        )
         return {
             "connected": self.is_connected,
             "devices_count": len(self.devices),
             "location_id": self.location_id,
-            "session_valid": days_left > 0 or self._connected,
+            "session_valid": session_valid,
+            "expiring_soon": expiring_soon,
             "cake_session_expires": self._cake_expires,
+            "cake_session_expires_iso": expires_iso,
             "days_left": round(days_left, 1),
+            "last_error": self._last_error,
         }
+
+    def add_status_listener(self, listener: Callable[[dict[str, Any]], Any]) -> None:
+        """Register a callback for bridge/session health updates."""
+        if listener not in self._status_listeners:
+            self._status_listeners.append(listener)
+
+    def remove_status_listener(self, listener: Callable[[dict[str, Any]], Any]) -> None:
+        """Unregister a health status callback."""
+        if listener in self._status_listeners:
+            self._status_listeners.remove(listener)
+
+    def _notify_status_listeners(self) -> None:
+        """Notify all registered listeners of bridge/session health changes."""
+        health = self.get_health()
+        for cb in list(self._status_listeners):
+            try:
+                res = cb(health)
+                if asyncio.iscoroutine(res):
+                    try:
+                        asyncio.create_task(res)
+                    except RuntimeError:
+                        res.close()
+            except Exception as err:
+                _LOGGER.debug("Error in status listener: %s", err)
 
     def add_listener(self, listener: Callable[[str, dict[str, Any]], Any]) -> None:
         """Register a callback for device state changes."""
@@ -192,6 +238,151 @@ class SmartThingsDashboardClient:
         except Exception as err:
             raise DashboardAuthError(f"Failed to read storage state: {err}") from err
 
+    def _write_storage_state(self, state: dict[str, Any]) -> None:
+        """Atomically persist storage_state JSON to disk with restricted permissions."""
+        self.storage_state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.storage_state_file.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp_path.chmod(0o600)
+        os.replace(tmp_path, self.storage_state_file)
+
+    def _persist_updated_cookies(self, resp: aiohttp.ClientResponse) -> bool:
+        """Persist any Set-Cookie headers returned by my.smartthings.com."""
+        resp_cookies = getattr(resp, "cookies", None)
+        if not resp_cookies:
+            return False
+
+        try:
+            if self.storage_state_file.is_file():
+                state = parse_cookies_to_storage_state(
+                    self.storage_state_file.read_text(encoding="utf-8")
+                )
+            else:
+                state = {"cookies": []}
+        except Exception:
+            state = {"cookies": []}
+
+        cookies_list: list[dict[str, Any]] = list(state.get("cookies", []))
+        by_name: dict[str, dict[str, Any]] = {
+            c["name"]: c for c in cookies_list if isinstance(c, dict) and c.get("name")
+        }
+
+        changed = False
+        updated_names: list[str] = []
+
+        for name, morsel in resp_cookies.items():
+            val = morsel.value if hasattr(morsel, "value") else morsel.get("value")
+            if not val:
+                continue
+            m_dict = (
+                morsel
+                if isinstance(morsel, dict)
+                else {
+                    "max-age": morsel["max-age"],
+                    "expires": morsel["expires"],
+                    "domain": morsel["domain"],
+                    "path": morsel["path"],
+                }
+            )
+
+            expires: float | None = None
+            max_age_raw = m_dict.get("max-age")
+            if max_age_raw not in (None, ""):
+                try:
+                    max_age = float(max_age_raw)
+                    if max_age > 0:
+                        expires = time.time() + max_age
+                except (TypeError, ValueError):
+                    pass
+            if expires is None and m_dict.get("expires"):
+                try:
+                    expires = parsedate_to_datetime(str(m_dict["expires"])).timestamp()
+                except (TypeError, ValueError, IndexError):
+                    pass
+
+            existing = by_name.get(name)
+            if existing is not None:
+                cookie_changed = False
+                if existing.get("value") != val:
+                    existing["value"] = val
+                    cookie_changed = True
+                old_exp = float(existing.get("expires") or 0)
+                if expires is not None and expires > 0 and expires > old_exp + 60:
+                    existing["expires"] = expires
+                    cookie_changed = True
+                if m_dict.get("domain") and not existing.get("domain"):
+                    existing["domain"] = m_dict["domain"]
+                    cookie_changed = True
+                if m_dict.get("path") and not existing.get("path"):
+                    existing["path"] = m_dict["path"]
+                    cookie_changed = True
+                if cookie_changed:
+                    changed = True
+                    updated_names.append(name)
+            else:
+                entry: dict[str, Any] = {
+                    "name": name,
+                    "value": val,
+                    "domain": m_dict.get("domain") or "my.smartthings.com",
+                    "path": m_dict.get("path") or "/",
+                }
+                if expires is not None and expires > 0:
+                    entry["expires"] = expires
+                cookies_list.append(entry)
+                by_name[name] = entry
+                changed = True
+                updated_names.append(name)
+
+        if not changed:
+            return False
+
+        self._write_storage_state({"cookies": cookies_list})
+        cake = by_name.get("cake_session")
+        if cake and (cake.get("expires") or 0) > 0:
+            self._cake_expires = float(cake["expires"])
+        days = self.get_health()["days_left"]
+        _LOGGER.info(
+            "Persisted updated SmartThings cookies (%s); session days_left=%.1f",
+            ", ".join(updated_names),
+            days,
+        )
+        self._notify_status_listeners()
+        return True
+
+    def trigger_reconnect(self) -> None:
+        """Wake the dashboard connection loop and force an immediate reconnect."""
+        self._reconnect_event.set()
+        if self._ws and not self._ws.closed:
+            try:
+                asyncio.create_task(self._ws.close())
+            except RuntimeError:
+                pass
+
+    def update_cookies(self, raw_cookies: str) -> dict[str, Any]:
+        """Validate, atomically save new cookies, and trigger immediate reconnect."""
+        state = parse_cookies_to_storage_state(raw_cookies)
+        cookies = state.get("cookies", [])
+        if not any(c.get("name") == "cake_session" and c.get("value") for c in cookies):
+            raise DashboardAuthError(
+                "Missing 'cake_session' cookie. Please export cookies from "
+                "https://my.smartthings.com while signed in."
+            )
+        self._write_storage_state(state)
+        self._extract_cookies_and_expiry()
+        self._last_error = None
+        self._notify_status_listeners()
+        self.trigger_reconnect()
+        return {"cookies_saved": len(cookies), **self.get_health()}
+
+    async def _wait_or_reconnect(self, seconds: float) -> None:
+        """Sleep for `seconds` unless `trigger_reconnect()` wakes us immediately."""
+        try:
+            await asyncio.wait_for(self._reconnect_event.wait(), timeout=seconds)
+        except TimeoutError:
+            pass
+        finally:
+            self._reconnect_event.clear()
+
     async def _fetch_csrf_token(self, cookie_str: str) -> str:
         """Fetch csrfToken from my.smartthings.com HTML."""
         headers = {
@@ -209,11 +400,12 @@ class SmartThingsDashboardClient:
                 if "login" in loc or "signin" in loc:
                     raise DashboardAuthError(
                         "my.smartthings.com session expired (redirected to login). "
-                        "Run './scripts/interactive_login.sh' to re-authenticate."
+                        "Paste fresh cookies in the Web UI or run './scripts/interactive_login.sh'."
                     )
             if resp.status != 200:
                 raise DashboardError(f"HTTP error fetching dashboard HTML: {resp.status}")
 
+            self._persist_updated_cookies(resp)
             text = await resp.text()
             # Extract csrfToken
             match = re.search(r'csrfToken:\s*["\']([^"\']+)["\']', text)
@@ -221,9 +413,15 @@ class SmartThingsDashboardClient:
                 idx = text.find('csrfToken: "')
                 if idx != -1:
                     end = text.find('"', idx + 12)
-                    return text[idx + 12 : end]
+                    token = text[idx + 12 : end]
+                    self._last_csrf_token = token
+                    self._last_cookie_str = cookie_str
+                    return token
                 raise DashboardError("csrfToken not found in my.smartthings.com HTML.")
-            return match.group(1)
+            token = match.group(1)
+            self._last_csrf_token = token
+            self._last_cookie_str = cookie_str
+            return token
 
     async def _send_frame(self, frame: str) -> None:
         """Send raw frame over active WebSocket."""
@@ -282,9 +480,54 @@ class SmartThingsDashboardClient:
             }
         return res
 
+    async def _async_http_refresh_cookies(self) -> None:
+        """Probe HTTP endpoints to capture and persist any refreshed Set-Cookie headers."""
+        if not self._session or self._session.closed:
+            return
+        try:
+            cookie_str, _ = self._extract_cookies_and_expiry()
+        except Exception:
+            cookie_str = self._last_cookie_str
+        if not cookie_str:
+            return
+
+        headers: dict[str, str] = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            ),
+            "Cookie": cookie_str,
+            "Origin": "https://my.smartthings.com",
+        }
+        if self._last_csrf_token:
+            headers["x-csrf-token"] = self._last_csrf_token
+
+        updated = False
+        try:
+            async with self._session.post(
+                AUTH_URL,
+                headers=headers,
+                json={"extend": True, "stayLoggedIn": True, "sessionLength": 2592000},
+                allow_redirects=False,
+            ) as resp:
+                updated = self._persist_updated_cookies(resp)
+        except Exception as err:
+            _LOGGER.debug("HTTP auth refresh check skipped: %s", err)
+
+        if not updated:
+            try:
+                async with self._session.get(
+                    DASHBOARD_URL, headers=headers, allow_redirects=False
+                ) as resp:
+                    if resp.status == 200:
+                        self._persist_updated_cookies(resp)
+            except Exception as err:
+                _LOGGER.debug("HTTP dashboard cookie check skipped: %s", err)
+
     async def async_extend_session(self) -> Any:
-        """Extend 30-day session by calling api/auth.create({ extend: True })."""
+        """Extend 30-day session via WebSocket api/auth.create and capture HTTP Set-Cookie."""
         _LOGGER.info("Calling api/auth.create to extend 30-day dashboard session...")
+        res = None
         try:
             res = await self._call_service(
                 "create",
@@ -293,10 +536,10 @@ class SmartThingsDashboardClient:
                 {},
             )
             _LOGGER.info("Extended session result: %s", res)
-            return res
         except Exception as err:
             _LOGGER.warning("Could not extend session: %s", err)
-            return None
+        await self._async_http_refresh_cookies()
+        return res
 
     def _parse_incoming_frame(self, payload: str) -> None:
         """Parse Socket.IO / Engine.IO frame from server."""
@@ -490,6 +733,7 @@ class SmartThingsDashboardClient:
     async def _run_loop(self) -> None:
         """Main loop managing connection, sync, and event listening."""
         while self._running:
+            self._reconnect_event.clear()
             try:
                 cookie_str, _ = self._extract_cookies_and_expiry()
                 if not self._session or self._session.closed:
@@ -526,6 +770,8 @@ class SmartThingsDashboardClient:
 
                         # 2. Authenticate
                         auth_res = await self._call_service("authenticate", {})
+                        self._last_error = None
+                        self._notify_status_listeners()
                         _LOGGER.info(
                             "Authenticated dashboard session for: %s",
                             auth_res.get("user", {}).get("userName", "User"),
@@ -584,7 +830,8 @@ class SmartThingsDashboardClient:
                             )
                             _LOGGER.info("Subscribed to live device events successfully!")
 
-                            # 8. Notify initial state
+                            # 8. Notify initial state & bridge health
+                            self._notify_status_listeners()
                             for dev_id in self.device_status:
                                 self._notify_listeners(dev_id, self.get_device_flat_state(dev_id))
 
@@ -609,14 +856,19 @@ class SmartThingsDashboardClient:
 
             except DashboardAuthError as err:
                 _LOGGER.error("Dashboard auth failed: %s", err)
+                self._last_error = str(err)
                 self._connected = False
-                await asyncio.sleep(60)  # Wait 1 minute before retrying
+                self._notify_status_listeners()
+                await self._wait_or_reconnect(60)
             except Exception as err:
                 _LOGGER.warning("Dashboard connection dropped (%s). Reconnecting in 10s...", err)
+                self._last_error = str(err)
                 self._connected = False
-                await asyncio.sleep(10)
+                self._notify_status_listeners()
+                await self._wait_or_reconnect(10)
             finally:
                 self._connected = False
+                self._notify_status_listeners()
 
     def start(self) -> None:
         """Start the background dashboard client task."""

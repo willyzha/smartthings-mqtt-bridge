@@ -35,6 +35,13 @@ async def test_bridge_endpoints(bridge_client_and_app):
     app = server.app
 
     async with TestClient(TestServer(app)) as client:
+        # GET / (built-in cookie refresh Web UI)
+        resp = await client.get("/")
+        assert resp.status == 200
+        html = await resp.text()
+        assert "SmartThings MQTT Bridge" in html
+        assert "/session" in html
+
         # GET /health
         resp = await client.get("/health")
         assert resp.status == 200
@@ -43,6 +50,29 @@ async def test_bridge_endpoints(bridge_client_and_app):
         assert health["devices_count"] == 1
         assert health["mqtt_enabled"] is False
         assert health["mqtt_bridge_connected"] is False
+
+        # POST /session with missing cake_session -> 400
+        resp = await client.post("/session", json={"cookies": "other=abc"})
+        assert resp.status == 400
+        err_body = await resp.json()
+        assert "cake_session" in err_body["error"]
+
+        # POST /session with valid Cookie-Editor JSON -> 200 and saves storage_state.json
+        import json
+        import time
+
+        future_exp = time.time() + 86400 * 29
+        cookie_json = json.dumps(
+            [{"name": "cake_session", "value": "fresh_val", "expirationDate": future_exp}]
+        )
+        resp = await client.post("/session", json={"cookies": cookie_json})
+        assert resp.status == 200
+        sess_res = await resp.json()
+        assert sess_res["status"] == "ok"
+        assert sess_res["reconnecting"] is True
+        assert sess_res["cookies_saved"] == 1
+        assert sess_res["days_left"] >= 28.9
+        assert dashboard.storage_state_file.is_file()
 
         # GET /dashboard/health
         resp = await client.get("/dashboard/health")

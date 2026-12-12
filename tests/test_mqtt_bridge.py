@@ -389,9 +389,72 @@ async def test_run_loop_subscribes_ha_status_and_republishes_on_reconnect():
     discovery_publishes = [
         t
         for t, _, _ in published
-        if t.startswith("homeassistant/sensor/") and t.endswith("/config")
+        if t.startswith("homeassistant/sensor/")
+        and t.endswith("/config")
+        and "smartthings_bridge_" not in t
     ]
     assert len(discovery_publishes) == 2
+
+    bridge_sensor_publishes = [
+        t for t, _, _ in published if "smartthings_bridge_session_days_left" in t
+    ]
+    assert len(bridge_sensor_publishes) == 2
+
+
+@pytest.mark.asyncio
+async def test_bridge_session_health_sensors():
+    import time
+
+    dashboard = SmartThingsDashboardClient()
+    dashboard._cake_expires = time.time() + 86400 * 12  # 12 days left
+    dashboard._connected = True
+    dashboard._ws = MagicMock()
+    dashboard._ws.closed = False
+    dashboard.devices = {"dev-1": {"deviceId": "dev-1", "name": "Washer"}}
+
+    bridge = SmartThingsMQTTBridge(
+        dashboard_client=dashboard,
+        mqtt_host="127.0.0.1",
+        topic_prefix="smartthings",
+        discovery_prefix="homeassistant",
+    )
+
+    published = []
+
+    async def mock_publish(topic, payload, retain=False, qos=0):
+        published.append((topic, json.loads(payload) if payload.startswith("{") else payload))
+
+    bridge._safe_publish = mock_publish
+    bridge._connected = True
+    bridge._client = MagicMock()
+
+    await bridge._publish_bridge_health(publish_discovery=True)
+
+    topics = dict(published)
+    days_cfg = topics["homeassistant/sensor/smartthings_bridge_session_days_left/config"]
+    assert days_cfg["has_entity_name"] is True
+    assert days_cfg["entity_category"] == "diagnostic"
+    assert days_cfg["unit_of_measurement"] == "d"
+    assert days_cfg["device"]["name"] == "SmartThings Bridge"
+
+    exp_cfg = topics["homeassistant/binary_sensor/smartthings_bridge_session_expiring_soon/config"]
+    assert exp_cfg["device_class"] == "problem"
+
+    conn_cfg = topics["homeassistant/binary_sensor/smartthings_bridge_dashboard_connected/config"]
+    assert conn_cfg["device_class"] == "connectivity"
+
+    state = topics["smartthings/bridge/state"]
+    assert state["session_days_left"] >= 11.9
+    assert state["session_expiring_soon"] is False
+    assert state["dashboard_connected"] is True
+    assert state["devices_count"] == 1
+
+    # Simulate expiring soon (2 days left)
+    published.clear()
+    dashboard._cake_expires = time.time() + 86400 * 2
+    await bridge._publish_bridge_health(publish_discovery=False)
+    state2 = dict(published)["smartthings/bridge/state"]
+    assert state2["session_expiring_soon"] is True
 
 
 @pytest.mark.asyncio

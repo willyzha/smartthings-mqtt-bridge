@@ -75,6 +75,8 @@ class BridgeServer:
 
     def _setup_routes(self) -> None:
         """Register HTTP routes."""
+        self.app.router.add_get("/", self.handle_index)
+        self.app.router.add_post("/session", self.handle_post_session)
         self.app.router.add_get("/health", self.handle_health)
         self.app.router.add_get("/dashboard/health", self.handle_dashboard_health)
         self.app.router.add_get("/dashboard/devices", self.handle_dashboard_devices)
@@ -84,6 +86,41 @@ class BridgeServer:
         self.app.router.add_post(
             "/dashboard/devices/{device_id}/command", self.handle_dashboard_command
         )
+
+    async def handle_index(self, request: web.Request) -> web.Response:
+        """Serve built-in status and cookie refresh web UI."""
+        return web.Response(text=_INDEX_HTML, content_type="text/html")
+
+    async def handle_post_session(self, request: web.Request) -> web.Response:
+        """Accept updated my.smartthings.com cookies, persist them, and reconnect."""
+        raw_cookies = ""
+        content_type = request.content_type or ""
+        if content_type == "application/x-www-form-urlencoded":
+            post_data = await request.post()
+            raw_cookies = str(post_data.get("cookies", ""))
+        else:
+            body_text = await request.text()
+            if body_text.strip().startswith("{"):
+                try:
+                    parsed = await request.json()
+                    if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), str):
+                        raw_cookies = parsed["cookies"]
+                    else:
+                        raw_cookies = body_text
+                except Exception:
+                    raw_cookies = body_text
+            else:
+                raw_cookies = body_text
+
+        try:
+            result = self.dashboard.update_cookies(raw_cookies)
+        except Exception as err:
+            return web.json_response({"error": str(err)}, status=400)
+
+        if self.mqtt_bridge and self.mqtt_bridge.is_connected:
+            await self.mqtt_bridge._publish_bridge_health(publish_discovery=False)
+
+        return web.json_response({"status": "ok", "reconnecting": True, **result})
 
     def _health_payload(self) -> dict[str, object]:
         """Build shared health payload for /health and /dashboard/health."""
@@ -177,3 +214,187 @@ class BridgeServer:
                 await self.mqtt_bridge.stop()
             await self.dashboard.stop()
             await runner.cleanup()
+
+
+_INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SmartThings MQTT Bridge</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f3f4f6;
+    --muted: #9ca3af; --ok: #10b981; --warn: #f59e0b; --err: #ef4444;
+    --accent: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text); padding: 24px;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 1.5rem; }
+  p.sub { margin: 0 0 20px; color: var(--muted); font-size: 0.95rem; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px; margin-bottom: 18px;
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .stat { background: #0f172a; padding: 12px; border-radius: 8px; border: 1px solid #1e293b; }
+  .stat .label { font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
+  .stat .val { font-size: 1.05rem; font-weight: 600; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .err { color: var(--err); }
+  .banner {
+    margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+    background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fca5a5; font-size: 0.88rem; display: none; word-break: break-word;
+  }
+  ol { margin: 8px 0 14px 20px; padding: 0; color: var(--muted); font-size: 0.92rem; }
+  li { margin-bottom: 6px; }
+  a { color: var(--accent); }
+  textarea {
+    width: 100%; min-height: 150px; background: #0f172a; color: var(--text);
+    border: 1px solid #334155; border-radius: 8px; padding: 12px;
+    font-family: ui-monospace, monospace; font-size: 0.85rem; resize: vertical;
+  }
+  .actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  button {
+    background: var(--accent); color: #082f49; border: none; border-radius: 8px;
+    padding: 10px 18px; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+  }
+  button.sec { background: #1f2937; color: var(--text); }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  #msg { font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SmartThings MQTT Bridge</h1>
+  <p class="sub">Session monitor &amp; 10-second cookie refresh for my.smartthings.com</p>
+
+  <div class="card">
+    <div class="grid">
+      <div class="stat">
+        <div class="label">Dashboard WebSocket</div>
+        <div class="val" id="ws">Checking...</div>
+      </div>
+      <div class="stat">
+        <div class="label">Session Cookie</div>
+        <div class="val" id="sess">Checking...</div>
+      </div>
+      <div class="stat">
+        <div class="label">MQTT Broker</div>
+        <div class="val" id="mqtt">Checking...</div>
+      </div>
+      <div class="stat">
+        <div class="label">Devices</div>
+        <div class="val" id="devs">-</div>
+      </div>
+    </div>
+    <div class="banner" id="errbox"></div>
+    <div class="actions">
+      <button type="button" class="sec" onclick="loadHealth()">Refresh Status</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>Update Session Cookies</strong>
+    <ol>
+      <li>Open <a href="https://my.smartthings.com" target="_blank" rel="noreferrer">
+        my.smartthings.com</a> in your browser and sign in (check Stay signed in).</li>
+      <li>Export cookies using <strong>Cookie-Editor &rarr; Export &rarr; JSON</strong>
+        (or copy the <code>Cookie:</code> header from DevTools Network tab).</li>
+      <li>Paste below and click <strong>Save &amp; Reconnect</strong>.</li>
+    </ol>
+    <textarea id="cookies" placeholder='[{"name":"cake_session","value":"..."}]'></textarea>
+    <div class="actions">
+      <button type="button" id="savebtn" onclick="saveCookies()">Save &amp; Reconnect</button>
+      <span id="msg"></span>
+    </div>
+  </div>
+</div>
+<script>
+async function loadHealth() {
+  try {
+    const r = await fetch('/health');
+    const d = await r.json();
+    const ws = document.getElementById('ws');
+    ws.textContent = d.connected ? 'Connected' : 'Disconnected';
+    ws.className = 'val ' + (d.connected ? 'ok' : 'err');
+
+    const sess = document.getElementById('sess');
+    if (!d.session_valid) {
+      sess.textContent = 'Expired';
+      sess.className = 'val err';
+    } else if (d.expiring_soon) {
+      sess.textContent = d.days_left + 'd left';
+      sess.className = 'val warn';
+    } else {
+      sess.textContent = d.days_left > 0 ? (d.days_left + 'd left') : 'Active';
+      sess.className = 'val ok';
+    }
+
+    const mqtt = document.getElementById('mqtt');
+    if (!d.mqtt_enabled) {
+      mqtt.textContent = 'Disabled';
+      mqtt.className = 'val';
+    } else {
+      mqtt.textContent = d.mqtt_bridge_connected ? 'Connected' : 'Disconnected';
+      mqtt.className = 'val ' + (d.mqtt_bridge_connected ? 'ok' : 'err');
+    }
+
+    document.getElementById('devs').textContent = d.devices_count ?? 0;
+    const eb = document.getElementById('errbox');
+    if (d.last_error) {
+      eb.textContent = 'Last error: ' + d.last_error;
+      eb.style.display = 'block';
+    } else {
+      eb.style.display = 'none';
+    }
+  } catch (e) {
+    document.getElementById('ws').textContent = 'Error';
+  }
+}
+
+async function saveCookies() {
+  const btn = document.getElementById('savebtn');
+  const msg = document.getElementById('msg');
+  const raw = document.getElementById('cookies').value.trim();
+  if (!raw) {
+    msg.textContent = 'Please paste your cookies first.';
+    msg.className = 'err';
+    return;
+  }
+  btn.disabled = true;
+  msg.textContent = 'Saving...';
+  msg.className = '';
+  try {
+    const r = await fetch('/session', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({cookies: raw})
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      msg.textContent = d.error || 'Failed to update cookies.';
+      msg.className = 'err';
+    } else {
+      msg.textContent = 'Saved ' + d.cookies_saved + ' cookies. Reconnecting...';
+      msg.className = 'ok';
+      document.getElementById('cookies').value = '';
+      setTimeout(loadHealth, 3000);
+    }
+  } catch (e) {
+    msg.textContent = 'Request failed: ' + e;
+    msg.className = 'err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+loadHealth();
+</script>
+</body>
+</html>
+"""

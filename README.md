@@ -33,8 +33,8 @@ flowchart LR
 ```
 
 - **Real-time WebSocket push + 60s safety-net poll**: Connects directly to `my.smartthings.com`'s Socket.IO feed (`api/subscription DEVICE_EVENT`) for instant state updates, plus a 60-second fallback poll.
-- **Native Home Assistant MQTT Discovery**: Publishes clean `has_entity_name: true` configs, dynamically resolves native device units (`°C`, `°F`, `ppm`, `%`, `µg/m³`), and supports bidirectional control (`switch`, `lock`).
-- **Auto-extending 30-day session**: Periodically calls `api/auth.create` (`extend: true`) over the active WebSocket connection.
+- **Native Home Assistant MQTT Discovery**: Publishes clean `has_entity_name: true` configs, dynamically resolves native device units (`°C`, `°F`, `ppm`, `%`, `µg/m³`), supports bidirectional control (`switch`, `lock`), and exposes **SmartThings Bridge** diagnostic sensors (`Session Days Left`, `Session Expiring Soon`, `Dashboard Connected`) for expiry alerts.
+- **10-second Web UI cookie refresh (`:8765`) + HTTP `Set-Cookie` persistence**: Persists any updated `Set-Cookie` headers atomically back to `storage_state.json` and provides a built-in web form at `http://<server-ip>:8765/` (`POST /session`) to paste refreshed cookies without SSH or restarting.
 - **Lightweight Docker image**: Built on `python:3.12-slim` (~210 MB, multi-arch `amd64`/`arm64`) published to `ghcr.io/willyzha/smartthings-mqtt-bridge:latest`.
 
 ---
@@ -119,6 +119,8 @@ Open Home Assistant → **Settings → Devices & Services → MQTT** — all dis
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
+| `/` | `GET` | Built-in Web UI for live session status and 10-second cookie refresh |
+| `/session` | `POST` | Update `storage_state.json` with fresh cookies (`{"cookies": ...}`) and reconnect |
 | `/health` | `GET` | Service, WebSocket, session, and MQTT bridge health |
 | `/dashboard/health` | `GET` | Detailed WebSocket connection, device count, and cookie expiry info |
 | `/dashboard/devices` | `GET` | List all discovered SmartThings devices |

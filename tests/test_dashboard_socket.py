@@ -236,3 +236,77 @@ def test_parse_cookies_cookie_editor_json_and_raw_header(tmp_path):
     assert "cake_session=raw_cake" in cookie_str2
     assert "other=abc" in cookie_str2
     assert cake_exp2 == 0.0
+
+
+def test_persist_updated_cookies_from_http_response(tmp_path):
+    import time
+    from http.cookies import SimpleCookie
+    from unittest.mock import MagicMock
+
+    state_file = tmp_path / "storage_state.json"
+    old_exp = time.time() + 86400 * 2  # 2 days left
+    state_file.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {"name": "cake_session", "value": "old_cake", "expires": old_exp},
+                    {"name": "sa_did", "value": "did_1"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = SmartThingsDashboardClient(storage_state_file=state_file)
+    client._extract_cookies_and_expiry()
+
+    status_updates = []
+    client.add_status_listener(lambda h: status_updates.append(h))
+
+    jar = SimpleCookie()
+    jar["cake_session"] = "fresh_cake"
+    jar["cake_session"]["max-age"] = str(86400 * 30)
+    jar["cake_session"]["path"] = "/"
+    jar["extra_tok"] = "xyz"
+
+    fake_resp = MagicMock()
+    fake_resp.cookies = jar
+
+    changed = client._persist_updated_cookies(fake_resp)
+    assert changed is True
+
+    # Calling again with identical values should be a no-op
+    assert client._persist_updated_cookies(fake_resp) is False
+
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    by_name = {c["name"]: c for c in saved["cookies"]}
+    assert by_name["cake_session"]["value"] == "fresh_cake"
+    assert by_name["cake_session"]["expires"] > old_exp + 86400 * 20
+    assert by_name["extra_tok"]["value"] == "xyz"
+    assert client.get_health()["days_left"] >= 29.0
+    assert len(status_updates) == 1
+
+
+def test_update_cookies_validates_cake_session_and_triggers_reconnect(tmp_path):
+    import time
+
+    state_file = tmp_path / "storage_state.json"
+    client = SmartThingsDashboardClient(storage_state_file=state_file)
+    client._last_error = "previous error"
+
+    with pytest.raises(DashboardAuthError, match="cake_session"):
+        client.update_cookies('[{"name": "other", "value": "123"}]')
+
+    future_exp = time.time() + 86400 * 25
+    payload = json.dumps(
+        [{"name": "cake_session", "value": "new_cake_val", "expirationDate": future_exp}]
+    )
+    res = client.update_cookies(payload)
+
+    assert res["cookies_saved"] == 1
+    assert res["session_valid"] is True
+    assert res["expiring_soon"] is False
+    assert res["days_left"] >= 24.9
+    assert client._last_error is None
+    assert client._reconnect_event.is_set() is True
+    assert state_file.is_file()

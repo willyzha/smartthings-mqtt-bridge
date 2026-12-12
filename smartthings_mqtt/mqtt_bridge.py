@@ -331,7 +331,9 @@ class SmartThingsMQTTBridge:
         self._connected = False
         self._client: aiomqtt.Client | None = None
         self._task: asyncio.Task[None] | None = None
+        self._health_task: asyncio.Task[None] | None = None
         self._discovered_entities: set[str] = set()
+        self._bridge_discovered = False
 
     @property
     def is_connected(self) -> bool:
@@ -341,20 +343,24 @@ class SmartThingsMQTTBridge:
         """Start background MQTT bridge loop."""
         if not self._running:
             self._running = True
-            # Register listener on dashboard client
+            # Register listeners on dashboard client
             self.dashboard_client.add_listener(self._on_dashboard_event)
+            self.dashboard_client.add_status_listener(self._on_dashboard_status)
             self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
         """Stop MQTT bridge."""
         self._running = False
         self.dashboard_client.remove_listener(self._on_dashboard_event)
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        self.dashboard_client.remove_status_listener(self._on_dashboard_status)
+        for task in (self._health_task, self._task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._health_task = None
         self._connected = False
         self._client = None
 
@@ -362,6 +368,99 @@ class SmartThingsMQTTBridge:
         """Callback from SmartThingsDashboardClient when device state updates."""
         if self.is_connected:
             asyncio.create_task(self._sync_device(device_id, flat_state))
+
+    def _on_dashboard_status(self, health: dict[str, Any]) -> None:
+        """Callback from SmartThingsDashboardClient when session/connection health updates."""
+        if self.is_connected:
+            asyncio.create_task(
+                self._publish_bridge_health(publish_discovery=not self._bridge_discovered)
+            )
+
+    async def _publish_bridge_health(self, publish_discovery: bool = False) -> None:
+        """Publish bridge diagnostic sensors and session expiry state to Home Assistant."""
+        if not self.is_connected:
+            return
+
+        state_topic = f"{self.topic_prefix}/bridge/state"
+        if publish_discovery or not self._bridge_discovered:
+            bridge_device = {
+                "identifiers": ["smartthings_mqtt_bridge"],
+                "name": "SmartThings Bridge",
+                "manufacturer": "smartthings-mqtt-bridge",
+                "model": "Web-to-MQTT Bridge",
+            }
+            avail = {
+                "availability_topic": f"{self.topic_prefix}/status",
+                "payload_available": "online",
+                "payload_not_available": "offline",
+                "entity_category": "diagnostic",
+                "has_entity_name": True,
+                "state_topic": state_topic,
+                "device": bridge_device,
+            }
+            entities: list[tuple[str, dict[str, Any]]] = [
+                (
+                    f"{self.discovery_prefix}/sensor/smartthings_bridge_session_days_left/config",
+                    {
+                        **avail,
+                        "name": "Session Days Left",
+                        "unique_id": "smartthings_bridge_session_days_left",
+                        "value_template": "{{ value_json.session_days_left }}",
+                        "device_class": "duration",
+                        "state_class": "measurement",
+                        "unit_of_measurement": "d",
+                        "icon": "mdi:calendar-clock",
+                    },
+                ),
+                (
+                    f"{self.discovery_prefix}/binary_sensor/"
+                    "smartthings_bridge_session_expiring_soon/config",
+                    {
+                        **avail,
+                        "name": "Session Expiring Soon",
+                        "unique_id": "smartthings_bridge_session_expiring_soon",
+                        "value_template": "{{ value_json.session_expiring_soon }}",
+                        "device_class": "problem",
+                        "payload_on": True,
+                        "payload_off": False,
+                        "icon": "mdi:key-alert",
+                    },
+                ),
+                (
+                    f"{self.discovery_prefix}/binary_sensor/"
+                    "smartthings_bridge_dashboard_connected/config",
+                    {
+                        **avail,
+                        "name": "Dashboard Connected",
+                        "unique_id": "smartthings_bridge_dashboard_connected",
+                        "value_template": "{{ value_json.dashboard_connected }}",
+                        "device_class": "connectivity",
+                        "payload_on": True,
+                        "payload_off": False,
+                    },
+                ),
+            ]
+            for topic, cfg in entities:
+                await self._safe_publish(topic, json.dumps(cfg), retain=True)
+            self._bridge_discovered = True
+
+        health = self.dashboard_client.get_health()
+        payload = {
+            "session_days_left": health.get("days_left", 0.0),
+            "session_expiring_soon": health.get("expiring_soon", True),
+            "session_valid": health.get("session_valid", False),
+            "dashboard_connected": health.get("connected", False),
+            "devices_count": health.get("devices_count", 0),
+            "cake_session_expires": health.get("cake_session_expires_iso"),
+        }
+        await self._safe_publish(state_topic, json.dumps(payload), retain=True)
+
+    async def _bridge_health_loop(self) -> None:
+        """Periodically refresh bridge session diagnostics every 15 minutes."""
+        while self._running and self.is_connected:
+            await asyncio.sleep(900)
+            if self.is_connected:
+                await self._publish_bridge_health(publish_discovery=False)
 
     async def _safe_publish(
         self, topic: str, payload: str, retain: bool = False, qos: int = 0
@@ -518,9 +617,13 @@ class SmartThingsMQTTBridge:
             self._discovered_entities.add(entity_id)
 
     async def _publish_all_discoveries_and_states(self, force_discovery: bool = False) -> None:
-        """Publish discovery and state for all currently known devices."""
+        """Publish discovery and state for bridge diagnostics and all known devices."""
         if force_discovery:
             self._discovered_entities.clear()
+            self._bridge_discovered = False
+        await self._publish_bridge_health(
+            publish_discovery=force_discovery or not self._bridge_discovered
+        )
         for dev_id in list(self.dashboard_client.devices.keys()):
             flat_state = self.dashboard_client.get_device_flat_state(dev_id)
             await self._sync_device(dev_id, flat_state)
@@ -642,9 +745,19 @@ class SmartThingsMQTTBridge:
                     # Publish discovery and initial states (re-discover on every connect)
                     await self._publish_all_discoveries_and_states(force_discovery=True)
 
-                    # Message loop
-                    async for message in client.messages:
-                        await self._handle_mqtt_message(message)
+                    self._health_task = asyncio.create_task(self._bridge_health_loop())
+                    try:
+                        # Message loop
+                        async for message in client.messages:
+                            await self._handle_mqtt_message(message)
+                    finally:
+                        if self._health_task and not self._health_task.done():
+                            self._health_task.cancel()
+                            try:
+                                await self._health_task
+                            except asyncio.CancelledError:
+                                pass
+                        self._health_task = None
 
             except asyncio.CancelledError:
                 break

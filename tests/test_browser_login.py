@@ -8,9 +8,23 @@ import pytest
 
 from smartthings_mqtt.browser_login import (
     InteractiveBrowserLogin,
+    _build_launch_args,
     _handle_input_message,
     _is_logged_in,
 )
+
+
+def test_build_launch_args():
+    headless_args = _build_launch_args(None)
+    assert "--headless=new" in headless_args
+    assert "--disable-gpu" in headless_args
+    assert "--no-sandbox" in headless_args
+    assert "--disable-dev-shm-usage" in headless_args
+
+    xvfb_args = _build_launch_args(":99")
+    assert "--headless=new" not in xvfb_args
+    assert "--disable-gpu" in xvfb_args
+    assert "--no-sandbox" in xvfb_args
 
 
 def test_is_logged_in_detection():
@@ -79,3 +93,52 @@ async def test_run_websocket_session_unavailable():
     sent = ws.send_json.call_args.args[0]
     assert sent["type"] == "error"
     assert "not installed" in sent["message"]
+
+
+@pytest.mark.asyncio
+async def test_run_websocket_session_aborts_on_early_close(monkeypatch):
+    import asyncio
+    import types
+
+    from aiohttp import WSMsgType
+
+    entered_pw = asyncio.Event()
+
+    class SlowPlaywrightCtx:
+        async def __aenter__(self):
+            entered_pw.set()
+            await asyncio.sleep(10)
+            return MagicMock()
+
+        async def __aexit__(self, *args):
+            pass
+
+    fake_async_pw = types.SimpleNamespace(async_playwright=lambda: SlowPlaywrightCtx())
+    monkeypatch.setitem(__import__("sys").modules, "playwright", types.SimpleNamespace())
+    monkeypatch.setitem(__import__("sys").modules, "playwright.async_api", fake_async_pw)
+
+    class ClosingWS:
+        closed = False
+
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, data):
+            self.sent.append(data)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await entered_pw.wait()
+            return types.SimpleNamespace(type=WSMsgType.TEXT, data='{"type": "close"}')
+
+    login = InteractiveBrowserLogin()
+    login.is_available = MagicMock(return_value=True)
+    ws = ClosingWS()
+
+    await asyncio.wait_for(
+        login.run_websocket_session(ws, lambda raw: {"cookies_saved": 1}),
+        timeout=2.0,
+    )
+    assert ws.sent == [{"type": "status", "message": "Starting browser runtime..."}]

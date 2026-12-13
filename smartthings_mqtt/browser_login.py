@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import json
 import logging
@@ -20,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 LOGIN_START_URL = "https://my.smartthings.com"
 DEFAULT_VIEWPORT = {"width": 460, "height": 780}
 SESSION_TIMEOUT_SECONDS = 300
+LAUNCH_TIMEOUT_SECONDS = 120
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
@@ -37,6 +39,25 @@ ALLOWED_KEYS = {
 }
 
 
+def _build_launch_args(display: str | None) -> list[str]:
+    """Build Chromium launch flags optimized for low-overhead container environments."""
+    args = [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--no-first-run",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--mute-audio",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    if display is None:
+        args.insert(0, "--headless=new")
+    return args
+
+
 def _is_logged_in(url: str, cookies: list[dict[str, Any]]) -> bool:
     """Return True when active URL is my.smartthings.com and cake_session is present."""
     lowered = (url or "").lower()
@@ -48,10 +69,14 @@ def _is_logged_in(url: str, cookies: list[dict[str, Any]]) -> bool:
 
 
 def _start_xvfb() -> tuple[subprocess.Popen[bytes] | None, str | None]:
-    """Start a temporary Xvfb display if no DISPLAY is set and Xvfb is installed."""
+    """Start Xvfb only if DISPLAY is set or BROWSER_USE_XVFB=true is configured."""
     existing = os.environ.get("DISPLAY")
     if existing:
         return None, existing
+
+    use_xvfb = os.environ.get("BROWSER_USE_XVFB", "").strip().lower() in ("1", "true", "yes")
+    if not use_xvfb:
+        return None, None
 
     xvfb_bin = shutil.which("Xvfb")
     if not xvfb_bin:
@@ -140,20 +165,14 @@ class InteractiveBrowserLogin:
             return
 
         async with self._lock:
-            from playwright.async_api import async_playwright
-
-            await send_json_safe({"type": "status", "message": "Launching browser..."})
-
-            xvfb_proc, display = _start_xvfb()
-            if xvfb_proc is not None:
-                await asyncio.sleep(0.4)
-
+            xvfb_proc: subprocess.Popen[bytes] | None = None
             browser = None
             context = None
-            pw_ctx = async_playwright()
+            pw_ctx: Any = None
             pw = None
             state_holder: dict[str, Any] = {"page": None, "cdp": None}
             done_event = asyncio.Event()
+            setup_task: asyncio.Task[None] | None = None
             watcher_task: asyncio.Task[None] | None = None
             reader_task: asyncio.Task[None] | None = None
 
@@ -202,22 +221,64 @@ class InteractiveBrowserLogin:
                     },
                 )
 
-            try:
+            async def ws_reader() -> None:
+                try:
+                    async for msg in ws:
+                        if done_event.is_set():
+                            break
+                        if msg.type == WSMsgType.TEXT:
+                            try:
+                                payload = json.loads(msg.data)
+                            except Exception:
+                                continue
+                            msg_type = str(payload.get("type", "")).lower()
+                            if msg_type == "close":
+                                done_event.set()
+                                return
+                            active = state_holder["page"]
+                            if active is None:
+                                continue
+                            try:
+                                keep = await _handle_input_message(active, payload)
+                                if not keep:
+                                    done_event.set()
+                                    return
+                            except Exception as err:
+                                _LOGGER.debug("Input handler ignored error: %s", err)
+                        elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                            break
+                finally:
+                    done_event.set()
+
+            async def setup_browser() -> None:
+                nonlocal xvfb_proc, pw_ctx, pw, browser, context
+                from playwright.async_api import async_playwright
+
+                await send_json_safe({"type": "status", "message": "Starting browser runtime..."})
+
+                xvfb_proc, display = _start_xvfb()
+                if xvfb_proc is not None:
+                    await asyncio.sleep(0.4)
+
+                pw_ctx = async_playwright()
                 pw = await pw_ctx.__aenter__()
+                if done_event.is_set():
+                    return
+
+                await send_json_safe({"type": "status", "message": "Launching Chromium..."})
                 launch_env = os.environ.copy()
                 if display:
                     launch_env["DISPLAY"] = display
 
                 browser = await pw.chromium.launch(
                     headless=display is None,
-                    args=[
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-blink-features=AutomationControlled",
-                    ],
+                    args=_build_launch_args(display),
                     ignore_default_args=["--enable-automation"],
                     env=launch_env,
                 )
+                if done_event.is_set():
+                    return
+
                 context = await browser.new_context(
                     viewport=DEFAULT_VIEWPORT,
                     user_agent=USER_AGENT,
@@ -230,7 +291,24 @@ class InteractiveBrowserLogin:
                 context.on("page", on_new_page)
                 await attach_screencast(page)
 
-                await page.goto(LOGIN_START_URL, wait_until="domcontentloaded", timeout=30000)
+                await send_json_safe(
+                    {"type": "status", "message": "Opening SmartThings sign-in page..."}
+                )
+                await page.goto(LOGIN_START_URL, wait_until="domcontentloaded", timeout=60000)
+
+                try:
+                    shot = await page.screenshot(type="jpeg", quality=75)
+                    await send_json_safe(
+                        {
+                            "type": "frame",
+                            "data": base64.b64encode(shot).decode("ascii"),
+                            "width": DEFAULT_VIEWPORT["width"],
+                            "height": DEFAULT_VIEWPORT["height"],
+                        }
+                    )
+                except Exception as err:
+                    _LOGGER.debug("Initial screenshot ignored error: %s", err)
+
                 await send_json_safe(
                     {
                         "type": "status",
@@ -240,81 +318,90 @@ class InteractiveBrowserLogin:
                     }
                 )
 
-                async def cookie_watcher() -> None:
-                    assert context is not None
-                    while not done_event.is_set():
-                        try:
-                            active = state_holder["page"]
-                            cookies = await context.cookies(["https://my.smartthings.com"])
-                            if active is not None and _is_logged_in(active.url, cookies):
-                                storage_state = await context.storage_state()
-                                res = on_cookies_captured(json.dumps(storage_state))
-                                await send_json_safe(
-                                    {
-                                        "type": "success",
-                                        "message": "Signed in! Reconnecting bridge...",
-                                        **res,
-                                    }
-                                )
-                                done_event.set()
-                                return
-                        except Exception as err:
-                            _LOGGER.debug("Cookie watcher error: %s", err)
-                        await asyncio.sleep(1.0)
-
-                async def ws_reader() -> None:
+            async def cookie_watcher() -> None:
+                assert context is not None
+                while not done_event.is_set():
                     try:
-                        async for msg in ws:
-                            if done_event.is_set():
-                                break
-                            if msg.type == WSMsgType.TEXT:
-                                try:
-                                    payload = json.loads(msg.data)
-                                except Exception:
-                                    continue
-                                active = state_holder["page"]
-                                if active is None:
-                                    continue
-                                try:
-                                    keep = await _handle_input_message(active, payload)
-                                    if not keep:
-                                        done_event.set()
-                                        return
-                                except Exception as err:
-                                    _LOGGER.debug("Input handler ignored error: %s", err)
-                            elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
-                                break
-                    finally:
-                        done_event.set()
+                        active = state_holder["page"]
+                        cookies = await context.cookies(["https://my.smartthings.com"])
+                        if active is not None and _is_logged_in(active.url, cookies):
+                            storage_state = await context.storage_state()
+                            res = on_cookies_captured(json.dumps(storage_state))
+                            await send_json_safe(
+                                {
+                                    "type": "success",
+                                    "message": "Signed in! Reconnecting bridge...",
+                                    **res,
+                                }
+                            )
+                            done_event.set()
+                            return
+                    except Exception as err:
+                        _LOGGER.debug("Cookie watcher error: %s", err)
+                    await asyncio.sleep(1.0)
 
-                watcher_task = asyncio.create_task(cookie_watcher())
+            try:
+                # Start reading WebSocket immediately so aiohttp heartbeat pings stay drained
+                # during Chromium launch and client closes abort startup cleanly.
                 reader_task = asyncio.create_task(ws_reader())
-                _done, pending = await asyncio.wait(
-                    {watcher_task, reader_task},
-                    timeout=SESSION_TIMEOUT_SECONDS,
+                setup_task = asyncio.create_task(setup_browser())
+
+                done, pending = await asyncio.wait(
+                    {setup_task, reader_task},
+                    timeout=LAUNCH_TIMEOUT_SECONDS,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if not done_event.is_set() and pending:
-                    await send_json_safe(
-                        {
-                            "type": "error",
-                            "message": (
-                                "Login session timed out (5 minutes). Click Sign In to retry."
-                            ),
-                        }
+
+                if setup_task in pending:
+                    setup_task.cancel()
+                    try:
+                        await setup_task
+                    except asyncio.CancelledError:
+                        pass
+                    if not done_event.is_set():
+                        await send_json_safe(
+                            {
+                                "type": "error",
+                                "message": "Browser startup timed out. Please try again.",
+                            }
+                        )
+                    return
+
+                if setup_task in done and not setup_task.cancelled():
+                    setup_exc = setup_task.exception()
+                    if setup_exc is not None:
+                        raise setup_exc
+
+                if not done_event.is_set() and reader_task not in done:
+                    watcher_task = asyncio.create_task(cookie_watcher())
+                    _watch_done, watch_pending = await asyncio.wait(
+                        {watcher_task, reader_task},
+                        timeout=SESSION_TIMEOUT_SECONDS,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if not done_event.is_set() and watch_pending:
+                        await send_json_safe(
+                            {
+                                "type": "error",
+                                "message": (
+                                    "Login session timed out (5 minutes). Click Sign In to retry."
+                                ),
+                            }
+                        )
 
             except Exception as err:
                 _LOGGER.exception("Interactive login session error: %s", err)
                 await send_json_safe({"type": "error", "message": f"Browser error: {err}"})
             finally:
                 done_event.set()
-                for task in (watcher_task, reader_task):
+                for task in (setup_task, watcher_task, reader_task):
                     if task and not task.done():
                         task.cancel()
                         try:
                             await task
                         except asyncio.CancelledError:
+                            pass
+                        except Exception:
                             pass
                 cdp = state_holder.get("cdp")
                 if cdp is not None:
@@ -332,7 +419,7 @@ class InteractiveBrowserLogin:
                         await browser.close()
                     except Exception:
                         pass
-                if pw is not None:
+                if pw_ctx is not None and pw is not None:
                     try:
                         await pw_ctx.__aexit__(None, None, None)
                     except Exception:

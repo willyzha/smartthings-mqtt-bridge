@@ -34,8 +34,8 @@ flowchart LR
 
 - **Real-time WebSocket push + 60s safety-net poll**: Connects directly to `my.smartthings.com`'s Socket.IO feed (`api/subscription DEVICE_EVENT`) for instant state updates, plus a 60-second fallback poll.
 - **Native Home Assistant MQTT Discovery**: Publishes clean `has_entity_name: true` configs, dynamically resolves native device units (`°C`, `°F`, `ppm`, `%`, `µg/m³`), supports bidirectional control (`switch`, `lock`), and exposes **SmartThings Bridge** diagnostic sensors (`Session Days Left`, `Session Expiring Soon`, `Dashboard Connected`) for expiry alerts.
-- **10-second Web UI cookie refresh (`:8765`) + HTTP `Set-Cookie` persistence**: Persists any updated `Set-Cookie` headers atomically back to `storage_state.json` and provides a built-in web form at `http://<server-ip>:8765/` (`POST /session`) to paste refreshed cookies without SSH or restarting.
-- **Lightweight Docker image**: Built on `python:3.12-slim` (~210 MB, multi-arch `amd64`/`arm64`) published to `ghcr.io/willyzha/smartthings-mqtt-bridge:latest`.
+- **10-second Mobile/iPad Sign-In Web UI (`:8765`) + HTTP `Set-Cookie` persistence**: Built-in Web UI at `http://<server-ip>:8765/` lets you sign into Samsung directly from iPhone/iPad (streaming an on-demand Chromium session) or paste cookies manually, while persisting any updated `Set-Cookie` headers atomically to `storage_state.json`.
+- **Docker image**: Built on `python:3.12-slim` + Chromium (multi-arch `amd64`/`arm64`) published to `ghcr.io/willyzha/smartthings-mqtt-bridge:latest`.
 
 ---
 
@@ -43,15 +43,19 @@ flowchart LR
 
 ### 1. Capture Your `my.smartthings.com` Session
 
-You only need your browser session cookies saved in `data/storage_state.json`. Choose either option:
+#### Option A: Sign In via the Built-in Web UI (Recommended for iPhone / iPad / Desktop)
 
-#### Option A: Headless / Any Browser (Recommended for Unraid / NAS)
+1. Start the container (see Step 2 below).
+2. Open `http://<server-ip>:8765/` in Safari, Chrome, or any browser on your phone, tablet, or computer.
+3. Tap **Sign In to SmartThings**, enter your Samsung login & 2FA using the touch screen + type bar, and wait ~2 seconds — cookies are captured into `data/storage_state.json` and MQTT reconnects automatically.
+
+#### Option B: Manual Cookie Import (Headless / CLI)
 
 1. Open [https://my.smartthings.com](https://my.smartthings.com) in your desktop browser and sign in (completing 2FA and checking **Stay signed in** if prompted).
 2. Export cookies for `my.smartthings.com` using either:
    - **Cookie-Editor extension** → **Export** → **Export as JSON**, or
    - **DevTools Network tab** (`F12`) → copy the `Cookie:` header value on a `my.smartthings.com` request.
-3. Import into `data/storage_state.json`:
+3. Paste into the **Manual Cookie Paste** section at `http://<server-ip>:8765/` or import via CLI:
    ```bash
    docker run --rm -i -v /path/to/data:/app/data \
      ghcr.io/willyzha/smartthings-mqtt-bridge:latest \
@@ -59,7 +63,7 @@ You only need your browser session cookies saved in `data/storage_state.json`. C
    # Paste your JSON or Cookie header string, then press Enter and Ctrl+D
    ```
 
-#### Option B: Desktop Chrome Capture Script
+#### Option C: Desktop Chrome Capture Script
 
 If running on a machine with a desktop display (requires `playwright` locally):
 ```bash
@@ -119,7 +123,8 @@ Open Home Assistant → **Settings → Devices & Services → MQTT** — all dis
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/` | `GET` | Built-in Web UI for live session status and 10-second cookie refresh |
+| `/` | `GET` | Built-in Web UI with mobile-friendly Samsung Sign-In and manual cookie paste |
+| `/ws/login` | `WS` | Live Chromium screencast & input WebSocket for interactive Samsung login |
 | `/session` | `POST` | Update `storage_state.json` with fresh cookies (`{"cookies": ...}`) and reconnect |
 | `/health` | `GET` | Service, WebSocket, session, and MQTT bridge health |
 | `/dashboard/health` | `GET` | Detailed WebSocket connection, device count, and cookie expiry info |

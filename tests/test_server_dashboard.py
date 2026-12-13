@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from smartthings_mqtt.browser_login import InteractiveBrowserLogin
 from smartthings_mqtt.dashboard import SmartThingsDashboardClient
 from smartthings_mqtt.server import BridgeServer
 
@@ -25,7 +26,9 @@ async def bridge_client_and_app(tmp_path):
         "dev-1": {"washerJobState": {"value": "wash", "componentId": "main"}}
     }
 
-    server = BridgeServer(dashboard_client=dashboard)
+    mock_browser = InteractiveBrowserLogin()
+    mock_browser.run_websocket_session = AsyncMock()
+    server = BridgeServer(dashboard_client=dashboard, browser_login=mock_browser)
     return server, dashboard
 
 
@@ -35,12 +38,14 @@ async def test_bridge_endpoints(bridge_client_and_app):
     app = server.app
 
     async with TestClient(TestServer(app)) as client:
-        # GET / (built-in cookie refresh Web UI)
+        # GET / (built-in mobile sign-in and cookie refresh Web UI)
         resp = await client.get("/")
         assert resp.status == 200
         html = await resp.text()
         assert "SmartThings MQTT Bridge" in html
         assert "/session" in html
+        assert "/ws/login" in html
+        assert "Sign In to SmartThings" in html
 
         # GET /health
         resp = await client.get("/health")
@@ -50,6 +55,12 @@ async def test_bridge_endpoints(bridge_client_and_app):
         assert health["devices_count"] == 1
         assert health["mqtt_enabled"] is False
         assert health["mqtt_bridge_connected"] is False
+        assert "browser_login_available" in health
+
+        # GET /ws/login upgrades to WebSocket and runs interactive session handler
+        async with client.ws_connect("/ws/login") as ws:
+            await ws.close()
+        server.browser_login.run_websocket_session.assert_awaited_once()
 
         # POST /session with missing cake_session -> 400
         resp = await client.post("/session", json={"cookies": "other=abc"})

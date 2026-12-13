@@ -6,9 +6,11 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 
+from .browser_login import InteractiveBrowserLogin
 from .const import (
     DEFAULT_DISCOVERY_PREFIX,
     DEFAULT_MQTT_PORT,
@@ -29,6 +31,7 @@ class BridgeServer:
     def __init__(
         self,
         dashboard_client: SmartThingsDashboardClient | None = None,
+        browser_login: InteractiveBrowserLogin | None = None,
         storage_state_file: Path | str = DEFAULT_STORAGE_STATE_FILE,
         host: str = DEFAULT_SERVER_HOST,
         port: int = DEFAULT_SERVER_PORT,
@@ -43,6 +46,7 @@ class BridgeServer:
         self.host = host
         self.port = port
         self.app = web.Application()
+        self.browser_login = browser_login or InteractiveBrowserLogin()
 
         # Dashboard Socket.IO client (30-day session)
         self.dashboard = dashboard_client or SmartThingsDashboardClient(
@@ -76,6 +80,7 @@ class BridgeServer:
     def _setup_routes(self) -> None:
         """Register HTTP routes."""
         self.app.router.add_get("/", self.handle_index)
+        self.app.router.add_get("/ws/login", self.handle_ws_login)
         self.app.router.add_post("/session", self.handle_post_session)
         self.app.router.add_get("/health", self.handle_health)
         self.app.router.add_get("/dashboard/health", self.handle_dashboard_health)
@@ -90,6 +95,24 @@ class BridgeServer:
     async def handle_index(self, request: web.Request) -> web.Response:
         """Serve built-in status and cookie refresh web UI."""
         return web.Response(text=_INDEX_HTML, content_type="text/html")
+
+    async def handle_ws_login(self, request: web.Request) -> web.WebSocketResponse:
+        """Interactive browser login WebSocket for capturing my.smartthings.com cookies."""
+        ws = web.WebSocketResponse(heartbeat=20.0)
+        await ws.prepare(request)
+
+        def on_captured(raw_json: str) -> dict[str, Any]:
+            res = self.dashboard.update_cookies(raw_json)
+            if self.mqtt_bridge and self.mqtt_bridge.is_connected:
+                asyncio.create_task(
+                    self.mqtt_bridge._publish_bridge_health(publish_discovery=False)
+                )
+            return res
+
+        await self.browser_login.run_websocket_session(ws, on_captured)
+        if not ws.closed:
+            await ws.close()
+        return ws
 
     async def handle_post_session(self, request: web.Request) -> web.Response:
         """Accept updated my.smartthings.com cookies, persist them, and reconnect."""
@@ -127,6 +150,7 @@ class BridgeServer:
         data = self.dashboard.get_health()
         data["mqtt_bridge_connected"] = self.mqtt_bridge.is_connected if self.mqtt_bridge else False
         data["mqtt_enabled"] = self.mqtt_bridge is not None
+        data["browser_login_available"] = self.browser_login.is_available()
         return data
 
     async def handle_health(self, request: web.Request) -> web.Response:
@@ -222,7 +246,7 @@ _INDEX_HTML = """<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>SmartThings MQTT Bridge</title>
-<style>
+  <style>
   :root {
     --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f3f4f6;
     --muted: #9ca3af; --ok: #10b981; --warn: #f59e0b; --err: #ef4444;
@@ -231,16 +255,16 @@ _INDEX_HTML = """<!DOCTYPE html>
   * { box-sizing: border-box; }
   body {
     margin: 0; font-family: system-ui, -apple-system, sans-serif;
-    background: var(--bg); color: var(--text); padding: 24px;
+    background: var(--bg); color: var(--text); padding: 16px;
   }
   .wrap { max-width: 720px; margin: 0 auto; }
-  h1 { margin: 0 0 6px; font-size: 1.5rem; }
-  p.sub { margin: 0 0 20px; color: var(--muted); font-size: 0.95rem; }
+  h1 { margin: 0 0 6px; font-size: 1.45rem; }
+  p.sub { margin: 0 0 18px; color: var(--muted); font-size: 0.92rem; }
   .card {
     background: var(--card); border: 1px solid var(--border);
-    border-radius: 12px; padding: 20px; margin-bottom: 18px;
+    border-radius: 12px; padding: 18px; margin-bottom: 16px;
   }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
   .stat { background: #0f172a; padding: 12px; border-radius: 8px; border: 1px solid #1e293b; }
   .stat .label { font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
   .stat .val { font-size: 1.05rem; font-weight: 600; }
@@ -250,28 +274,55 @@ _INDEX_HTML = """<!DOCTYPE html>
     background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4);
     color: #fca5a5; font-size: 0.88rem; display: none; word-break: break-word;
   }
-  ol { margin: 8px 0 14px 20px; padding: 0; color: var(--muted); font-size: 0.92rem; }
+  ol { margin: 8px 0 14px 20px; padding: 0; color: var(--muted); font-size: 0.9rem; }
   li { margin-bottom: 6px; }
   a { color: var(--accent); }
-  textarea {
-    width: 100%; min-height: 150px; background: #0f172a; color: var(--text);
-    border: 1px solid #334155; border-radius: 8px; padding: 12px;
-    font-family: ui-monospace, monospace; font-size: 0.85rem; resize: vertical;
+  textarea, input[type="text"], input[type="password"] {
+    background: #0f172a; color: var(--text);
+    border: 1px solid #334155; border-radius: 8px; padding: 10px 12px;
+    font-size: 16px;
   }
-  .actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  textarea {
+    width: 100%; min-height: 130px; font-family: ui-monospace, monospace;
+    font-size: 0.85rem; resize: vertical;
+  }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
   button {
     background: var(--accent); color: #082f49; border: none; border-radius: 8px;
-    padding: 10px 18px; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+    padding: 10px 16px; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+    touch-action: manipulation;
   }
   button.sec { background: #1f2937; color: var(--text); }
-  button:disabled { opacity: 0.6; cursor: wait; }
-  #msg { font-size: 0.9rem; }
+  button.sm { padding: 7px 11px; font-size: 0.85rem; }
+  button:disabled { opacity: 0.55; cursor: wait; }
+  #msg, #loginStatus { font-size: 0.9rem; }
+  #viewerWrap { display: none; margin-top: 14px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; align-items: center;
+  }
+  .screenBox {
+    background: #020617; border: 1px solid #334155; border-radius: 10px;
+    overflow: hidden; max-width: 460px; margin: 0 auto; outline: none;
+  }
+  #screen {
+    display: block; width: 100%; height: auto; cursor: pointer;
+    touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  }
+  .typeBar {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px;
+    max-width: 460px; margin-left: auto; margin-right: auto; align-items: center;
+  }
+  .typeBar input { flex: 1 1 180px; min-width: 0; }
+  .hideLbl {
+    display: flex; align-items: center; gap: 4px; font-size: 0.82rem; color: var(--muted);
+  }
+  summary { cursor: pointer; font-weight: 600; color: var(--muted); }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>SmartThings MQTT Bridge</h1>
-  <p class="sub">Session monitor &amp; 10-second cookie refresh for my.smartthings.com</p>
+  <p class="sub">Sign in directly from mobile/iPad or manage your my.smartthings.com session</p>
 
   <div class="card">
     <div class="grid">
@@ -299,7 +350,55 @@ _INDEX_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <strong>Update Session Cookies</strong>
+    <strong>Interactive Samsung Sign-In (iPhone / iPad / Desktop)</strong>
+    <p class="sub" style="margin:6px 0 12px;">
+      Tap below to open a temporary browser right here. Tap fields, type via the bar below,
+      and complete 2FA — cookies save and MQTT reconnects automatically.
+    </p>
+    <div class="actions" style="margin-top:0;">
+      <button type="button" id="loginBtn" onclick="startLogin()">Sign In to SmartThings</button>
+      <button type="button" id="stopBtn" class="sec" style="display:none;" onclick="stopLogin()">
+        Close Browser
+      </button>
+      <span id="loginStatus"></span>
+    </div>
+
+    <div id="viewerWrap">
+      <div class="toolbar">
+        <button type="button" class="sec sm" onclick="sendCmd({type:'back'})">&larr; Back</button>
+        <button type="button" class="sec sm" onclick="sendCmd({type:'reload'})">
+          &#8635; Reload
+        </button>
+        <button type="button" class="sec sm" onclick="sendCmd({type:'scroll',dy:-300})">
+          &uarr; Up
+        </button>
+        <button type="button" class="sec sm" onclick="sendCmd({type:'scroll',dy:300})">
+          &darr; Down
+        </button>
+      </div>
+      <div class="screenBox" id="screenBox" tabindex="0">
+        <img id="screen" alt="SmartThings Sign-In Stream" />
+      </div>
+      <div class="typeBar">
+        <input id="typeInput" type="text" autocomplete="off" autocapitalize="none"
+          autocorrect="off" placeholder="Tap a field above, then type here..." />
+        <label class="hideLbl">
+          <input type="checkbox" id="hideChk" onchange="toggleHide()" /> Hide
+        </label>
+        <button type="button" class="sm" onclick="sendTyped(false)">Send</button>
+        <button type="button" class="sec sm" onclick="sendTyped(true)" title="Enter">
+          &#8629;
+        </button>
+        <button type="button" class="sec sm" onclick="sendKey('Backspace')" title="Backspace">
+          &#9003;
+        </button>
+        <button type="button" class="sec sm" onclick="sendKey('Tab')" title="Tab">&#8677;</button>
+      </div>
+    </div>
+  </div>
+
+  <details class="card">
+    <summary>Manual Cookie Paste (Desktop / Advanced)</summary>
     <ol>
       <li>Open <a href="https://my.smartthings.com" target="_blank" rel="noreferrer">
         my.smartthings.com</a> in your browser and sign in (check Stay signed in).</li>
@@ -312,9 +411,125 @@ _INDEX_HTML = """<!DOCTYPE html>
       <button type="button" id="savebtn" onclick="saveCookies()">Save &amp; Reconnect</button>
       <span id="msg"></span>
     </div>
-  </div>
+  </details>
 </div>
 <script>
+let loginWs = null;
+let frameW = 460;
+let frameH = 780;
+
+function setLoginStatus(text, cls) {
+  const el = document.getElementById('loginStatus');
+  el.textContent = text;
+  el.className = cls || '';
+}
+
+function sendCmd(obj) {
+  if (loginWs && loginWs.readyState === WebSocket.OPEN) {
+    loginWs.send(JSON.stringify(obj));
+  }
+}
+
+function toggleHide() {
+  const inp = document.getElementById('typeInput');
+  inp.type = document.getElementById('hideChk').checked ? 'password' : 'text';
+}
+
+function sendTyped(withEnter) {
+  const inp = document.getElementById('typeInput');
+  const val = inp.value;
+  if (val) {
+    sendCmd({type: 'text', text: val});
+    inp.value = '';
+  }
+  if (withEnter) {
+    sendCmd({type: 'key', key: 'Enter'});
+  }
+}
+
+function sendKey(key) {
+  sendCmd({type: 'key', key});
+}
+
+function startLogin() {
+  if (loginWs) return;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  document.getElementById('loginBtn').disabled = true;
+  document.getElementById('stopBtn').style.display = 'inline-block';
+  document.getElementById('viewerWrap').style.display = 'block';
+  setLoginStatus('Connecting...', '');
+
+  loginWs = new WebSocket(proto + '//' + location.host + '/ws/login');
+  loginWs.onmessage = (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.type === 'frame') {
+      frameW = d.width || 460;
+      frameH = d.height || 780;
+      document.getElementById('screen').src = 'data:image/jpeg;base64,' + d.data;
+    } else if (d.type === 'status') {
+      setLoginStatus(d.message, '');
+    } else if (d.type === 'success') {
+      setLoginStatus(d.message, 'ok');
+      cleanupLoginUi(false);
+      setTimeout(loadHealth, 3000);
+    } else if (d.type === 'error') {
+      setLoginStatus(d.message, 'err');
+      cleanupLoginUi(false);
+    }
+  };
+  loginWs.onclose = () => cleanupLoginUi(true);
+  loginWs.onerror = () => setLoginStatus('WebSocket connection error.', 'err');
+}
+
+function stopLogin() {
+  sendCmd({type: 'close'});
+  cleanupLoginUi(true);
+}
+
+function cleanupLoginUi(clearStatus) {
+  if (loginWs) {
+    try { loginWs.close(); } catch (_) {}
+    loginWs = null;
+  }
+  document.getElementById('loginBtn').disabled = false;
+  document.getElementById('stopBtn').style.display = 'none';
+  document.getElementById('viewerWrap').style.display = 'none';
+  if (clearStatus) {
+    const cur = document.getElementById('loginStatus');
+    if (cur.className !== 'ok' && cur.className !== 'err') {
+      cur.textContent = '';
+    }
+  }
+}
+
+document.getElementById('screen').addEventListener('click', (e) => {
+  const img = e.currentTarget;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const x = Math.round(((e.clientX - rect.left) / rect.width) * frameW);
+  const y = Math.round(((e.clientY - rect.top) / rect.height) * frameH);
+  sendCmd({type: 'click', x, y});
+});
+
+document.getElementById('typeInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    sendTyped(true);
+  }
+});
+
+document.getElementById('screenBox').addEventListener('keydown', (e) => {
+  const special = ['Enter', 'Backspace', 'Tab', 'Escape',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+  if (special.includes(e.key)) {
+    e.preventDefault();
+    sendKey(e.key);
+  } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    sendCmd({type: 'text', text: e.key});
+  }
+});
+
 async function loadHealth() {
   try {
     const r = await fetch('/health');

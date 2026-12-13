@@ -1,0 +1,348 @@
+"""On-demand Playwright Chromium + CDP screencast login helper for mobile/iPad web UI."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import logging
+import os
+import shutil
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from aiohttp import WSMsgType, web
+
+_LOGGER = logging.getLogger(__name__)
+
+LOGIN_START_URL = "https://my.smartthings.com"
+DEFAULT_VIEWPORT = {"width": 460, "height": 780}
+SESSION_TIMEOUT_SECONDS = 300
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+ALLOWED_KEYS = {
+    "Enter",
+    "Backspace",
+    "Tab",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Space",
+}
+
+
+def _is_logged_in(url: str, cookies: list[dict[str, Any]]) -> bool:
+    """Return True when active URL is my.smartthings.com and cake_session is present."""
+    lowered = (url or "").lower()
+    if "my.smartthings.com" not in lowered:
+        return False
+    if any(token in lowered for token in ("signin", "login", "account.samsung.com")):
+        return False
+    return any(c.get("name") == "cake_session" and bool(c.get("value")) for c in cookies)
+
+
+def _start_xvfb() -> tuple[subprocess.Popen[bytes] | None, str | None]:
+    """Start a temporary Xvfb display if no DISPLAY is set and Xvfb is installed."""
+    existing = os.environ.get("DISPLAY")
+    if existing:
+        return None, existing
+
+    xvfb_bin = shutil.which("Xvfb")
+    if not xvfb_bin:
+        return None, None
+
+    try:
+        Path("/tmp/.X99-lock").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    proc = subprocess.Popen(
+        [xvfb_bin, ":99", "-screen", "0", "1024x900x24", "-nolisten", "tcp"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc, ":99"
+
+
+async def _handle_input_message(page: Any, payload: dict[str, Any]) -> bool:
+    """Apply a remote pointer/keyboard/navigation command to the active Playwright page."""
+    msg_type = str(payload.get("type", "")).lower()
+    if msg_type == "click":
+        x = float(payload.get("x", 0))
+        y = float(payload.get("y", 0))
+        await page.mouse.click(x, y)
+    elif msg_type == "text":
+        text = str(payload.get("text", ""))
+        if text:
+            await page.keyboard.insert_text(text)
+    elif msg_type == "key":
+        key = str(payload.get("key", ""))
+        if key in ALLOWED_KEYS:
+            await page.keyboard.press(key)
+    elif msg_type == "scroll":
+        dy = float(payload.get("dy", 250))
+        await page.mouse.wheel(0, dy)
+    elif msg_type == "back":
+        await page.go_back(wait_until="domcontentloaded", timeout=10000)
+    elif msg_type == "reload":
+        await page.reload(wait_until="domcontentloaded", timeout=15000)
+    elif msg_type == "close":
+        return False
+    return True
+
+
+class InteractiveBrowserLogin:
+    """Manages an on-demand interactive Chromium session streamed over WebSocket."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+
+    def is_available(self) -> bool:
+        """Return True if Playwright is installed in this Python environment."""
+        return importlib.util.find_spec("playwright") is not None
+
+    async def run_websocket_session(
+        self,
+        ws: web.WebSocketResponse,
+        on_cookies_captured: Callable[[str], dict[str, Any]],
+    ) -> None:
+        """Run interactive SmartThings login session over WebSocket until captured or closed."""
+
+        async def send_json_safe(data: dict[str, Any]) -> None:
+            if not ws.closed:
+                try:
+                    await ws.send_json(data)
+                except Exception:
+                    pass
+
+        if not self.is_available():
+            await send_json_safe(
+                {
+                    "type": "error",
+                    "message": "Playwright browser is not installed in this environment.",
+                }
+            )
+            return
+
+        if self._lock.locked():
+            await send_json_safe(
+                {
+                    "type": "error",
+                    "message": "Another login session is already active.",
+                }
+            )
+            return
+
+        async with self._lock:
+            from playwright.async_api import async_playwright
+
+            await send_json_safe({"type": "status", "message": "Launching browser..."})
+
+            xvfb_proc, display = _start_xvfb()
+            if xvfb_proc is not None:
+                await asyncio.sleep(0.4)
+
+            browser = None
+            context = None
+            pw_ctx = async_playwright()
+            pw = None
+            state_holder: dict[str, Any] = {"page": None, "cdp": None}
+            done_event = asyncio.Event()
+            watcher_task: asyncio.Task[None] | None = None
+            reader_task: asyncio.Task[None] | None = None
+
+            async def attach_screencast(target_page: Any) -> None:
+                old_cdp = state_holder.get("cdp")
+                if old_cdp is not None:
+                    try:
+                        await old_cdp.send("Page.stopScreencast")
+                    except Exception:
+                        pass
+
+                state_holder["page"] = target_page
+                assert context is not None
+                cdp = await context.new_cdp_session(target_page)
+                state_holder["cdp"] = cdp
+
+                async def handle_frame(params: dict[str, Any]) -> None:
+                    try:
+                        await cdp.send(
+                            "Page.screencastFrameAck",
+                            {"sessionId": params["sessionId"]},
+                        )
+                        await send_json_safe(
+                            {
+                                "type": "frame",
+                                "data": params["data"],
+                                "width": DEFAULT_VIEWPORT["width"],
+                                "height": DEFAULT_VIEWPORT["height"],
+                            }
+                        )
+                    except Exception:
+                        pass
+
+                cdp.on(
+                    "Page.screencastFrame",
+                    lambda params: asyncio.create_task(handle_frame(params)),
+                )
+                await cdp.send(
+                    "Page.startScreencast",
+                    {
+                        "format": "jpeg",
+                        "quality": 75,
+                        "maxWidth": DEFAULT_VIEWPORT["width"],
+                        "maxHeight": DEFAULT_VIEWPORT["height"],
+                        "everyNthFrame": 1,
+                    },
+                )
+
+            try:
+                pw = await pw_ctx.__aenter__()
+                launch_env = os.environ.copy()
+                if display:
+                    launch_env["DISPLAY"] = display
+
+                browser = await pw.chromium.launch(
+                    headless=display is None,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                    ignore_default_args=["--enable-automation"],
+                    env=launch_env,
+                )
+                context = await browser.new_context(
+                    viewport=DEFAULT_VIEWPORT,
+                    user_agent=USER_AGENT,
+                )
+                page = await context.new_page()
+
+                def on_new_page(new_page: Any) -> None:
+                    asyncio.create_task(attach_screencast(new_page))
+
+                context.on("page", on_new_page)
+                await attach_screencast(page)
+
+                await page.goto(LOGIN_START_URL, wait_until="domcontentloaded", timeout=30000)
+                await send_json_safe(
+                    {
+                        "type": "status",
+                        "message": (
+                            "Sign in to Samsung below. Cookies will be captured automatically."
+                        ),
+                    }
+                )
+
+                async def cookie_watcher() -> None:
+                    assert context is not None
+                    while not done_event.is_set():
+                        try:
+                            active = state_holder["page"]
+                            cookies = await context.cookies(["https://my.smartthings.com"])
+                            if active is not None and _is_logged_in(active.url, cookies):
+                                storage_state = await context.storage_state()
+                                res = on_cookies_captured(json.dumps(storage_state))
+                                await send_json_safe(
+                                    {
+                                        "type": "success",
+                                        "message": "Signed in! Reconnecting bridge...",
+                                        **res,
+                                    }
+                                )
+                                done_event.set()
+                                return
+                        except Exception as err:
+                            _LOGGER.debug("Cookie watcher error: %s", err)
+                        await asyncio.sleep(1.0)
+
+                async def ws_reader() -> None:
+                    try:
+                        async for msg in ws:
+                            if done_event.is_set():
+                                break
+                            if msg.type == WSMsgType.TEXT:
+                                try:
+                                    payload = json.loads(msg.data)
+                                except Exception:
+                                    continue
+                                active = state_holder["page"]
+                                if active is None:
+                                    continue
+                                try:
+                                    keep = await _handle_input_message(active, payload)
+                                    if not keep:
+                                        done_event.set()
+                                        return
+                                except Exception as err:
+                                    _LOGGER.debug("Input handler ignored error: %s", err)
+                            elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                                break
+                    finally:
+                        done_event.set()
+
+                watcher_task = asyncio.create_task(cookie_watcher())
+                reader_task = asyncio.create_task(ws_reader())
+                _done, pending = await asyncio.wait(
+                    {watcher_task, reader_task},
+                    timeout=SESSION_TIMEOUT_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done_event.is_set() and pending:
+                    await send_json_safe(
+                        {
+                            "type": "error",
+                            "message": (
+                                "Login session timed out (5 minutes). Click Sign In to retry."
+                            ),
+                        }
+                    )
+
+            except Exception as err:
+                _LOGGER.exception("Interactive login session error: %s", err)
+                await send_json_safe({"type": "error", "message": f"Browser error: {err}"})
+            finally:
+                done_event.set()
+                for task in (watcher_task, reader_task):
+                    if task and not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                cdp = state_holder.get("cdp")
+                if cdp is not None:
+                    try:
+                        await cdp.send("Page.stopScreencast")
+                    except Exception:
+                        pass
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+                if browser is not None:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+                if pw is not None:
+                    try:
+                        await pw_ctx.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                if xvfb_proc is not None:
+                    try:
+                        xvfb_proc.terminate()
+                        xvfb_proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            xvfb_proc.kill()
+                        except Exception:
+                            pass

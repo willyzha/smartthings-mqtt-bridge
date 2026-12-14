@@ -28,6 +28,7 @@ DASHBOARD_URL = "https://my.smartthings.com/location"
 AUTH_URL = "https://my.smartthings.com/api/auth"
 WS_BASE_URL = "wss://my.smartthings.com/socket.io/"
 SESSION_EXPIRING_SOON_DAYS = 3.0
+SESSION_EXTEND_INTERVAL_SECONDS = 1800.0
 
 
 class DashboardError(Exception):
@@ -148,6 +149,8 @@ class SmartThingsDashboardClient:
         self.device_health: dict[str, str] = {}
         self._pending_responses: dict[int, asyncio.Future[Any]] = {}
         self._cake_expires: float = 0.0
+        self._auth_invalid: bool = False
+        self._last_extend_at: float = 0.0
         self._last_error: str | None = None
         self._last_csrf_token: str | None = None
         self._last_cookie_str: str = ""
@@ -160,7 +163,7 @@ class SmartThingsDashboardClient:
         """Return status metrics for the dashboard connection."""
         now = time.time()
         days_left = max(0.0, (self._cake_expires - now) / 86400) if self._cake_expires else 0.0
-        session_valid = days_left > 0 or self._connected
+        session_valid = (not self._auth_invalid) and (days_left > 0 or self._connected)
         expiring_soon = (not session_valid) or (
             self._cake_expires > 0 and days_left <= SESSION_EXPIRING_SOON_DAYS
         )
@@ -249,6 +252,13 @@ class SmartThingsDashboardClient:
             cake_exp = 0.0
             cookie_parts = []
             for c in cookies:
+                domain = str(c.get("domain") or "").lower().lstrip(".")
+                if (
+                    domain
+                    and domain != "smartthings.com"
+                    and not domain.endswith(".smartthings.com")
+                ):
+                    continue
                 cookie_parts.append(f"{c['name']}={c['value']}")
                 if c.get("name") == "cake_session":
                     exp = c.get("expires") or c.get("expirationDate") or 0
@@ -393,6 +403,7 @@ class SmartThingsDashboardClient:
             )
         self._write_storage_state(state)
         self._extract_cookies_and_expiry()
+        self._auth_invalid = False
         self._last_error = None
         self._notify_status_listeners()
         self.trigger_reconnect()
@@ -706,8 +717,10 @@ class SmartThingsDashboardClient:
                 }
 
     async def _periodic_poll_loop(self) -> None:
-        """Periodically refresh full device statuses as a fallback safety net."""
+        """Periodically refresh full device statuses and extend session every 30 minutes."""
         consecutive_failures = 0
+        if self._last_extend_at <= 0:
+            self._last_extend_at = time.monotonic()
         while self._running and self._connected:
             await asyncio.sleep(60)
             if not self._connected or not self.location_id:
@@ -769,19 +782,17 @@ class SmartThingsDashboardClient:
                     self.trigger_reconnect()
                     return
 
+            if time.monotonic() - self._last_extend_at >= SESSION_EXTEND_INTERVAL_SECONDS:
+                self._last_extend_at = time.monotonic()
+                await self.async_extend_session()
+
     async def _reader_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Continuously read and process frames from WebSocket."""
-        extend_counter = 0
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.TEXT:
                 self._parse_incoming_frame(msg.data)
             elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                 break
-
-            extend_counter += 1
-            if extend_counter >= 860:
-                extend_counter = 0
-                asyncio.create_task(self.async_extend_session())
 
     async def _run_loop(self) -> None:
         """Main loop managing connection, sync, and event listening."""
@@ -825,6 +836,8 @@ class SmartThingsDashboardClient:
 
                         # 2. Authenticate
                         auth_res = await self._call_service("authenticate", {})
+                        self._auth_invalid = False
+                        self._last_extend_at = time.monotonic()
                         self._last_error = None
                         self._notify_status_listeners()
                         _LOGGER.info(
@@ -911,6 +924,7 @@ class SmartThingsDashboardClient:
 
             except DashboardAuthError as err:
                 _LOGGER.error("Dashboard auth failed: %s", err)
+                self._auth_invalid = True
                 self._last_error = str(err)
                 self._connected = False
                 self._notify_status_listeners()

@@ -387,3 +387,48 @@ async def test_async_extend_session_triggers_reconnect_on_auth_error():
     await client.async_extend_session()
     client._async_http_refresh_cookies.assert_awaited_once()
     client.trigger_reconnect.assert_called_once()
+
+
+def test_health_marks_auth_invalid_and_filters_cookie_domains(tmp_path):
+    import time
+
+    state_file = tmp_path / "storage_state.json"
+    future_exp = time.time() + 86400 * 25
+    state_file.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "cake_session",
+                        "value": "cake_val",
+                        "domain": "my.smartthings.com",
+                        "expires": future_exp,
+                    },
+                    {"name": "_JTKN", "value": "jwt_val", "domain": ".smartthings.com"},
+                    {"name": "_GRECAPTCHA", "value": "skip_me", "domain": "www.recaptcha.net"},
+                    {"name": "sa_did", "value": "skip_samsung", "domain": ".samsung.com"},
+                    {"name": "domainless", "value": "keep_me"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = SmartThingsDashboardClient(storage_state_file=state_file)
+    cookie_str, _ = client._extract_cookies_and_expiry()
+    assert "cake_session=cake_val" in cookie_str
+    assert "_JTKN=jwt_val" in cookie_str
+    assert "domainless=keep_me" in cookie_str
+    assert "skip_me" not in cookie_str
+    assert "skip_samsung" not in cookie_str
+
+    client._auth_invalid = True
+    health = client.get_health()
+    assert health["session_valid"] is False
+    assert health["expiring_soon"] is True
+
+    res = client.update_cookies(
+        json.dumps([{"name": "cake_session", "value": "new_val", "expires": future_exp}])
+    )
+    assert client._auth_invalid is False
+    assert res["session_valid"] is True

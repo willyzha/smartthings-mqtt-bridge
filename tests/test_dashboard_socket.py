@@ -9,6 +9,7 @@ import pytest
 
 from smartthings_mqtt.dashboard import (
     DashboardAuthError,
+    DashboardError,
     SmartThingsDashboardClient,
     parse_cookies_to_storage_state,
 )
@@ -310,3 +311,79 @@ def test_update_cookies_validates_cake_session_and_triggers_reconnect(tmp_path):
     assert client._last_error is None
     assert client._reconnect_event.is_set() is True
     assert state_file.is_file()
+
+
+def test_parse_incoming_frame_auth_error_vs_generic_error():
+    import asyncio
+
+    async def _run():
+        client = SmartThingsDashboardClient()
+        loop = asyncio.get_running_loop()
+
+        fut_auth = loop.create_future()
+        client._pending_responses[1] = fut_auth
+        auth_err = json.dumps([{"name": "NotAuthenticated", "message": "Error", "code": 401}, None])
+        client._parse_incoming_frame(f"431{auth_err}")
+        assert isinstance(fut_auth.exception(), DashboardAuthError)
+
+        fut_gen = loop.create_future()
+        client._pending_responses[2] = fut_gen
+        client._parse_incoming_frame('432[{"name":"GeneralError","code":500},null]')
+        exc = fut_gen.exception()
+        assert isinstance(exc, DashboardError)
+        assert not isinstance(exc, DashboardAuthError)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_periodic_poll_loop_reconnects_on_auth_error_or_three_failures(monkeypatch):
+    import asyncio
+    from unittest.mock import MagicMock
+
+    async def fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("smartthings_mqtt.dashboard.asyncio.sleep", fast_sleep)
+
+    # 1. Immediate reconnect on DashboardAuthError
+    client = SmartThingsDashboardClient()
+    client._running = True
+    client._connected = True
+    client.location_id = "loc-1"
+    client.trigger_reconnect = MagicMock()
+    client._call_service = AsyncMock(
+        side_effect=DashboardAuthError("{'name': 'NotAuthenticated', 'code': 401}")
+    )
+
+    await asyncio.wait_for(client._periodic_poll_loop(), timeout=1.0)
+    assert client._call_service.await_count == 1
+    client.trigger_reconnect.assert_called_once()
+
+    # 2. Reconnect after 3 consecutive transient failures
+    client2 = SmartThingsDashboardClient()
+    client2._running = True
+    client2._connected = True
+    client2.location_id = "loc-1"
+    client2.trigger_reconnect = MagicMock()
+    client2._call_service = AsyncMock(side_effect=TimeoutError("poll timed out"))
+
+    await asyncio.wait_for(client2._periodic_poll_loop(), timeout=1.0)
+    assert client2._call_service.await_count == 3
+    client2.trigger_reconnect.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_async_extend_session_triggers_reconnect_on_auth_error():
+    from unittest.mock import MagicMock
+
+    client = SmartThingsDashboardClient()
+    client._call_service = AsyncMock(
+        side_effect=DashboardAuthError("{'name': 'NotAuthenticated', 'code': 401}")
+    )
+    client._async_http_refresh_cookies = AsyncMock()
+    client.trigger_reconnect = MagicMock()
+
+    await client.async_extend_session()
+    client._async_http_refresh_cookies.assert_awaited_once()
+    client.trigger_reconnect.assert_called_once()

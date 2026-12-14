@@ -38,6 +38,30 @@ class DashboardAuthError(DashboardError):
     """Authentication failed or session expired."""
 
 
+def _is_auth_error(err: Any) -> bool:
+    """Return True when an error payload or exception represents 401 NotAuthenticated."""
+    if isinstance(err, DashboardAuthError):
+        return True
+    if isinstance(err, dict):
+        if err.get("code") == 401:
+            return True
+        if str(err.get("name", "")).lower() == "notauthenticated":
+            return True
+        if str(err.get("className", "")).lower() == "not-authenticated":
+            return True
+    lowered = str(err).lower()
+    return any(
+        token in lowered
+        for token in (
+            "notauthenticated",
+            "not-authenticated",
+            "'code': 401",
+            '"code": 401',
+            "unauthorized",
+        )
+    )
+
+
 def parse_cookies_to_storage_state(raw_input: str) -> dict[str, Any]:
     """Normalize storage_state, Cookie-Editor JSON, or Cookie header into storage_state."""
     raw = raw_input.strip()
@@ -528,6 +552,7 @@ class SmartThingsDashboardClient:
         """Extend 30-day session via WebSocket api/auth.create and capture HTTP Set-Cookie."""
         _LOGGER.info("Calling api/auth.create to extend 30-day dashboard session...")
         res = None
+        auth_failed = False
         try:
             res = await self._call_service(
                 "create",
@@ -538,7 +563,12 @@ class SmartThingsDashboardClient:
             _LOGGER.info("Extended session result: %s", res)
         except Exception as err:
             _LOGGER.warning("Could not extend session: %s", err)
+            if _is_auth_error(err):
+                auth_failed = True
         await self._async_http_refresh_cookies()
+        if auth_failed:
+            _LOGGER.warning("Dashboard session reported unauthenticated; triggering reconnect...")
+            self.trigger_reconnect()
         return res
 
     def _parse_incoming_frame(self, payload: str) -> None:
@@ -564,7 +594,10 @@ class SmartThingsDashboardClient:
                         fut = self._pending_responses[msg_id]
                         if not fut.done():
                             if err:
-                                fut.set_exception(DashboardError(str(err)))
+                                exc_cls = (
+                                    DashboardAuthError if _is_auth_error(err) else DashboardError
+                                )
+                                fut.set_exception(exc_cls(str(err)))
                             else:
                                 fut.set_result(result)
                 except Exception as exc:
@@ -674,6 +707,7 @@ class SmartThingsDashboardClient:
 
     async def _periodic_poll_loop(self) -> None:
         """Periodically refresh full device statuses as a fallback safety net."""
+        consecutive_failures = 0
         while self._running and self._connected:
             await asyncio.sleep(60)
             if not self._connected or not self.location_id:
@@ -686,6 +720,7 @@ class SmartThingsDashboardClient:
                     timeout=15.0,
                 )
                 if isinstance(status_res, list):
+                    consecutive_failures = 0
                     updated_devs: set[str] = set()
                     for item in status_res:
                         dev_id = item.get("deviceId")
@@ -714,7 +749,25 @@ class SmartThingsDashboardClient:
                         _LOGGER.info("Polled state update for device %s", dev_id)
                         self._notify_listeners(dev_id, self.get_device_flat_state(dev_id))
             except Exception as err:
-                _LOGGER.debug("Error in periodic status poll: %s", err)
+                if _is_auth_error(err):
+                    _LOGGER.warning(
+                        "Periodic status poll returned unauthenticated (%s); reconnecting...",
+                        err,
+                    )
+                    self.trigger_reconnect()
+                    return
+                consecutive_failures += 1
+                _LOGGER.warning(
+                    "Error in periodic status poll (%d/3): %s",
+                    consecutive_failures,
+                    err,
+                )
+                if consecutive_failures >= 3:
+                    _LOGGER.warning(
+                        "Periodic status poll failed 3 consecutive times; triggering reconnect..."
+                    )
+                    self.trigger_reconnect()
+                    return
 
     async def _reader_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Continuously read and process frames from WebSocket."""
@@ -755,7 +808,9 @@ class SmartThingsDashboardClient:
                     "Origin": "https://my.smartthings.com",
                 }
 
-                async with self._session.ws_connect(ws_url, headers=headers) as ws:
+                async with self._session.ws_connect(
+                    ws_url, headers=headers, receive_timeout=90.0
+                ) as ws:
                     self._ws = ws
                     self._connected = True
                     _LOGGER.info("Connected to SmartThings Socket.IO WebSocket!")

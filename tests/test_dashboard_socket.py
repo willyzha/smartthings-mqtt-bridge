@@ -432,3 +432,132 @@ def test_health_marks_auth_invalid_and_filters_cookie_domains(tmp_path):
     )
     assert client._auth_invalid is False
     assert res["session_valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_async_http_refresh_cookies_uses_get_only_and_detects_login_redirect(tmp_path):
+    import time
+    from http.cookies import SimpleCookie
+    from unittest.mock import MagicMock
+
+    state_file = tmp_path / "storage_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "cake_session",
+                        "value": "old_cake",
+                        "domain": "my.smartthings.com",
+                        "expires": time.time() + 86400 * 10,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class FakeRespCtx:
+        def __init__(self, status, headers=None, cookies=None):
+            self.resp = MagicMock()
+            self.resp.status = status
+            self.resp.headers = headers or {}
+            self.resp.cookies = cookies
+
+        async def __aenter__(self):
+            return self.resp
+
+        async def __aexit__(self, *args):
+            return False
+
+    fake_session = MagicMock()
+    fake_session.closed = False
+    fake_session.post = MagicMock()
+
+    jar = SimpleCookie()
+    jar["cake_session"] = "rolled_cake"
+    jar["cake_session"]["max-age"] = str(86400 * 30)
+    fake_session.get = MagicMock(return_value=FakeRespCtx(200, cookies=jar))
+
+    client = SmartThingsDashboardClient(storage_state_file=state_file)
+    client._session = fake_session
+    client.trigger_reconnect = MagicMock()
+
+    await client._async_http_refresh_cookies()
+    fake_session.post.assert_not_called()
+    fake_session.get.assert_called_once()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["cookies"][0]["value"] == "rolled_cake"
+    client.trigger_reconnect.assert_not_called()
+
+    # Login redirect should trigger immediate reconnect
+    fake_session.get = MagicMock(
+        return_value=FakeRespCtx(302, headers={"Location": "https://account.samsung.com/login"})
+    )
+    await client._async_http_refresh_cookies()
+    client.trigger_reconnect.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_silent_refresh_success_and_cooldown(monkeypatch, tmp_path):
+    import asyncio
+    import time
+
+    state_file = tmp_path / "storage_state.json"
+    future_exp = time.time() + 86400 * 20
+    state_file.write_text(
+        json.dumps([{"name": "cake_session", "value": "old_cake", "expirationDate": future_exp}]),
+        encoding="utf-8",
+    )
+
+    refreshed_payload = json.dumps(
+        [{"name": "cake_session", "value": "refreshed_cake", "expirationDate": future_exp}]
+    )
+    attempts = []
+
+    async def fake_silent_refresh():
+        attempts.append(len(attempts) + 1)
+        if len(attempts) == 1:
+            return refreshed_payload
+        client._running = False
+        return None
+
+    client = SmartThingsDashboardClient(
+        storage_state_file=state_file,
+        silent_refresh_callback=fake_silent_refresh,
+    )
+    client._running = True
+
+    fetch_calls = []
+
+    async def fake_fetch_csrf(cookie_str):
+        fetch_calls.append(cookie_str)
+        if len(fetch_calls) >= 2:
+            # Fail again on the refreshed cookie to trigger a second auth error
+            if len(fetch_calls) >= 3:
+                client._running = False
+        raise DashboardAuthError("session expired")
+
+    client._fetch_csrf_token = AsyncMock(side_effect=fake_fetch_csrf)
+
+    wait_calls = []
+
+    async def fake_wait(secs):
+        wait_calls.append(secs)
+        # Advance cooldown check on 2nd failure via clock test below, stop after cooldown test
+        if len(wait_calls) >= 1:
+            client._running = False
+
+    client._wait_or_reconnect = AsyncMock(side_effect=fake_wait)
+
+    try:
+        await asyncio.wait_for(client._run_loop(), timeout=2.0)
+    finally:
+        await client.stop()
+
+    # First DashboardAuthError triggers silent refresh immediately and retries without waiting 60s
+    assert len(attempts) == 1
+    assert any("refreshed_cake" in c for c in fetch_calls)
+    # Second DashboardAuthError is within 30m cooldown, so silent refresh is NOT called again
+    assert len(wait_calls) == 1
+    assert wait_calls[0] == 60

@@ -9,6 +9,7 @@ import pytest
 from smartthings_mqtt.browser_login import (
     InteractiveBrowserLogin,
     _build_launch_args,
+    _cleanup_stale_singleton_locks,
     _handle_input_message,
     _is_logged_in,
 )
@@ -142,3 +143,141 @@ async def test_run_websocket_session_aborts_on_early_close(monkeypatch):
         timeout=2.0,
     )
     assert ws.sent == [{"type": "status", "message": "Starting browser runtime..."}]
+
+
+def test_cleanup_stale_singleton_locks_and_has_profile(tmp_path):
+    profile = tmp_path / "browser_profile"
+    login = InteractiveBrowserLogin(profile_dir=profile)
+    assert login.has_profile() is False
+
+    profile.mkdir()
+    assert login.has_profile() is False
+
+    (profile / "SingletonLock").write_text("1234", encoding="utf-8")
+    (profile / "SingletonSocket").write_text("", encoding="utf-8")
+    (profile / "SingletonCookie").write_text("", encoding="utf-8")
+    (profile / "Preferences").write_text("{}", encoding="utf-8")
+    assert login.has_profile() is True
+
+    _cleanup_stale_singleton_locks(profile)
+    assert not (profile / "SingletonLock").exists()
+    assert not (profile / "SingletonSocket").exists()
+    assert not (profile / "SingletonCookie").exists()
+    assert (profile / "Preferences").exists()
+
+
+@pytest.mark.asyncio
+async def test_async_silent_refresh_guards(tmp_path):
+    profile = tmp_path / "browser_profile"
+    login = InteractiveBrowserLogin(profile_dir=profile)
+    login.is_available = MagicMock(return_value=False)
+    assert await login.async_silent_refresh() is None
+
+    login.is_available = MagicMock(return_value=True)
+    # No profile on disk yet
+    assert await login.async_silent_refresh() is None
+
+
+@pytest.mark.asyncio
+async def test_async_silent_refresh_success_and_timeout(monkeypatch, tmp_path):
+    import json
+    import types
+
+    profile = tmp_path / "browser_profile"
+    profile.mkdir()
+    (profile / "Preferences").write_text("{}", encoding="utf-8")
+
+    # 1. Success path: stale cake_session cleared, fresh cake_session != old_cake captured
+    fake_page = MagicMock()
+    fake_page.url = "https://account.samsung.com/authorize"
+
+    async def fake_goto(url, **_kwargs):
+        fake_page.url = "https://my.smartthings.com/location"
+
+    fake_page.goto = AsyncMock(side_effect=fake_goto)
+
+    cookie_calls = 0
+
+    async def fake_cookies(_urls=None):
+        nonlocal cookie_calls
+        cookie_calls += 1
+        if cookie_calls == 1:
+            return [{"name": "cake_session", "value": "stale_cake"}]
+        if cookie_calls == 2:
+            # First poll: not yet refreshed
+            return []
+        return [{"name": "cake_session", "value": "fresh_cake"}]
+
+    fake_context = MagicMock()
+    fake_context.pages = [fake_page]
+    fake_context.cookies = AsyncMock(side_effect=fake_cookies)
+    fake_context.clear_cookies = AsyncMock()
+    fake_context.storage_state = AsyncMock(
+        return_value={"cookies": [{"name": "cake_session", "value": "fresh_cake"}]}
+    )
+    fake_context.close = AsyncMock()
+
+    fake_pw = MagicMock()
+    fake_pw.chromium.launch_persistent_context = AsyncMock(return_value=fake_context)
+
+    class FakePwCtx:
+        async def __aenter__(self):
+            return fake_pw
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(__import__("sys").modules, "playwright", types.SimpleNamespace())
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: FakePwCtx()),
+    )
+
+    async def fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("smartthings_mqtt.browser_login.asyncio.sleep", fast_sleep)
+
+    login = InteractiveBrowserLogin(profile_dir=profile)
+    login.is_available = MagicMock(return_value=True)
+
+    result = await login.async_silent_refresh(timeout=5.0)
+    assert result is not None
+    parsed = json.loads(result)
+    assert parsed["cookies"][0]["value"] == "fresh_cake"
+    fake_context.clear_cookies.assert_awaited_once_with(name="cake_session")
+    fake_context.close.assert_awaited_once()
+
+    # 2. Timeout path: stuck on Samsung login page -> returns None cleanly
+    fake_page2 = MagicMock()
+    fake_page2.url = "https://account.samsung.com/accounts/v1/STWS/signIn?secret=abc"
+    fake_page2.goto = AsyncMock()
+
+    fake_context2 = MagicMock()
+    fake_context2.pages = [fake_page2]
+    fake_context2.cookies = AsyncMock(return_value=[])
+    fake_context2.clear_cookies = AsyncMock()
+    fake_context2.storage_state = AsyncMock()
+    fake_context2.close = AsyncMock()
+
+    fake_pw2 = MagicMock()
+    fake_pw2.chromium.launch_persistent_context = AsyncMock(return_value=fake_context2)
+
+    class FakePwCtx2:
+        async def __aenter__(self):
+            return fake_pw2
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: FakePwCtx2()),
+    )
+
+    timed_out = await login.async_silent_refresh(timeout=0.01)
+    assert timed_out is None
+    fake_context2.storage_state.assert_not_awaited()
+    fake_context2.close.assert_awaited_once()

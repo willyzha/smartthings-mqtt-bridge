@@ -46,11 +46,13 @@ class BridgeServer:
         self.host = host
         self.port = port
         self.app = web.Application()
-        self.browser_login = browser_login or InteractiveBrowserLogin()
+        profile_dir = Path(storage_state_file).parent / "browser_profile"
+        self.browser_login = browser_login or InteractiveBrowserLogin(profile_dir=profile_dir)
 
         # Dashboard Socket.IO client (30-day session)
         self.dashboard = dashboard_client or SmartThingsDashboardClient(
-            storage_state_file=storage_state_file
+            storage_state_file=storage_state_file,
+            silent_refresh_callback=self.browser_login.async_silent_refresh,
         )
 
         # Home Assistant MQTT Bridge (if configured via arg or env)
@@ -151,6 +153,7 @@ class BridgeServer:
         data["mqtt_bridge_connected"] = self.mqtt_bridge.is_connected if self.mqtt_bridge else False
         data["mqtt_enabled"] = self.mqtt_bridge is not None
         data["browser_login_available"] = self.browser_login.is_available()
+        data["browser_profile_exists"] = self.browser_login.has_profile()
         return data
 
     async def handle_health(self, request: web.Request) -> web.Response:
@@ -352,8 +355,9 @@ _INDEX_HTML = """<!DOCTYPE html>
   <div class="card">
     <strong>Interactive Samsung Sign-In (iPhone / iPad / Desktop)</strong>
     <p class="sub" style="margin:6px 0 12px;">
-      Tap below to open a temporary browser right here. Tap fields, type via the bar below,
-      and complete 2FA — cookies save and MQTT reconnects automatically.
+      Tap below to sign in (check 'Remember my ID' / 'Stay signed in' so background renewal
+      works automatically). Tap fields, type via the bar below, and complete 2FA — cookies save
+      and MQTT reconnects automatically.
     </p>
     <div class="actions" style="margin-top:0;">
       <button type="button" id="loginBtn" onclick="startLogin()">Sign In to SmartThings</button>

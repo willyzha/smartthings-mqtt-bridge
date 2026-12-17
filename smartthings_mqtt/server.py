@@ -355,12 +355,15 @@ _INDEX_HTML = """<!DOCTYPE html>
   <div class="card">
     <strong>Interactive Samsung Sign-In (iPhone / iPad / Desktop)</strong>
     <p class="sub" style="margin:6px 0 12px;">
-      Tap below to sign in (check 'Remember my ID' / 'Stay signed in' so background renewal
-      works automatically). Tap fields, type via the bar below, and complete 2FA — cookies save
-      and MQTT reconnects automatically.
+      Tap below to sign in to Samsung. Once the SmartThings dashboard loads, open Settings and
+      enable 'Keep me signed in', then tap 'Save &amp; Connect'.
     </p>
     <div class="actions" style="margin-top:0;">
       <button type="button" id="loginBtn" onclick="startLogin()">Sign In to SmartThings</button>
+      <button type="button" id="saveLoginBtn"
+        style="display:none; background: var(--ok); color: #052e16;" onclick="saveLogin()">
+        Save &amp; Connect
+      </button>
       <button type="button" id="stopBtn" class="sec" style="display:none;" onclick="stopLogin()">
         Close Browser
       </button>
@@ -472,6 +475,11 @@ function startLogin() {
       document.getElementById('screen').src = 'data:image/jpeg;base64,' + d.data;
     } else if (d.type === 'status') {
       setLoginStatus(d.message, '');
+    } else if (d.type === 'logged_in') {
+      setLoginStatus(d.message, 'ok');
+      const sb = document.getElementById('saveLoginBtn');
+      sb.style.display = 'inline-block';
+      sb.disabled = false;
     } else if (d.type === 'success') {
       setLoginStatus(d.message, 'ok');
       cleanupLoginUi(false);
@@ -485,6 +493,13 @@ function startLogin() {
   loginWs.onerror = () => setLoginStatus('WebSocket connection error.', 'err');
 }
 
+function saveLogin() {
+  const sb = document.getElementById('saveLoginBtn');
+  sb.disabled = true;
+  setLoginStatus('Saving session...', '');
+  sendCmd({type: 'save'});
+}
+
 function stopLogin() {
   sendCmd({type: 'close'});
   cleanupLoginUi(true);
@@ -496,6 +511,9 @@ function cleanupLoginUi(clearStatus) {
     loginWs = null;
   }
   document.getElementById('loginBtn').disabled = false;
+  const sb = document.getElementById('saveLoginBtn');
+  sb.style.display = 'none';
+  sb.disabled = false;
   document.getElementById('stopBtn').style.display = 'none';
   document.getElementById('viewerWrap').style.display = 'none';
   if (clearStatus) {

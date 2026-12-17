@@ -281,3 +281,102 @@ async def test_async_silent_refresh_success_and_timeout(monkeypatch, tmp_path):
     assert timed_out is None
     fake_context2.storage_state.assert_not_awaited()
     fake_context2.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_websocket_session_waits_for_save_and_saves_on_close(monkeypatch, tmp_path):
+    import asyncio
+    import json
+    import types
+
+    from aiohttp import WSMsgType
+
+    async def _run_case(trigger_msg_type: str) -> None:
+        fake_page = MagicMock()
+        fake_page.url = "https://my.smartthings.com/location"
+        fake_page.goto = AsyncMock()
+        fake_page.screenshot = AsyncMock(return_value=b"jpg")
+
+        fake_cdp = MagicMock()
+        fake_cdp.on = MagicMock()
+        fake_cdp.send = AsyncMock()
+
+        fake_context = MagicMock()
+        fake_context.pages = [fake_page]
+        fake_context.on = MagicMock()
+        fake_context.new_cdp_session = AsyncMock(return_value=fake_cdp)
+        fake_context.cookies = AsyncMock(
+            return_value=[{"name": "cake_session", "value": "fresh_cake"}]
+        )
+        fake_context.storage_state = AsyncMock(
+            return_value={"cookies": [{"name": "cake_session", "value": "fresh_cake"}]}
+        )
+        fake_context.close = AsyncMock()
+
+        fake_pw = MagicMock()
+        fake_pw.chromium.launch_persistent_context = AsyncMock(return_value=fake_context)
+
+        class FakePwCtx:
+            async def __aenter__(self):
+                return fake_pw
+
+            async def __aexit__(self, *args):
+                pass
+
+        monkeypatch.setitem(__import__("sys").modules, "playwright", types.SimpleNamespace())
+        monkeypatch.setitem(
+            __import__("sys").modules,
+            "playwright.async_api",
+            types.SimpleNamespace(async_playwright=lambda: FakePwCtx()),
+        )
+
+        logged_in_event = asyncio.Event()
+        captured = []
+
+        class ControlledWS:
+            closed = False
+
+            def __init__(self):
+                self.sent = []
+                self._step = 0
+
+            async def send_json(self, data):
+                self.sent.append(data)
+                if data.get("type") == "logged_in":
+                    # Assert browser stayed open and did NOT capture cookies prematurely
+                    assert len(captured) == 0
+                    logged_in_event.set()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if self._step == 0:
+                    self._step += 1
+                    await logged_in_event.wait()
+                    return types.SimpleNamespace(
+                        type=WSMsgType.TEXT,
+                        data=json.dumps({"type": trigger_msg_type}),
+                    )
+                raise StopAsyncIteration
+
+        login = InteractiveBrowserLogin(profile_dir=tmp_path / f"prof_{trigger_msg_type}")
+        login.is_available = MagicMock(return_value=True)
+        ws = ControlledWS()
+
+        await asyncio.wait_for(
+            login.run_websocket_session(
+                ws,
+                lambda raw: captured.append(raw) or {"cookies_saved": 1},
+            ),
+            timeout=3.0,
+        )
+
+        msg_types = [m.get("type") for m in ws.sent]
+        assert msg_types.count("logged_in") == 1
+        assert msg_types.count("success") == 1
+        assert len(captured) == 1
+        assert "fresh_cake" in captured[0]
+
+    await _run_case("save")
+    await _run_case("close")

@@ -26,7 +26,7 @@ SILENT_REFRESH_URL = "https://my.smartthings.com/location"
 SILENT_REFRESH_TIMEOUT_SECONDS = 45.0
 SINGLETON_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 DEFAULT_VIEWPORT = {"width": 460, "height": 780}
-SESSION_TIMEOUT_SECONDS = 300
+SESSION_TIMEOUT_SECONDS = 420
 LAUNCH_TIMEOUT_SECONDS = 120
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -196,9 +196,34 @@ class InteractiveBrowserLogin:
             pw = None
             state_holder: dict[str, Any] = {"page": None, "cdp": None}
             done_event = asyncio.Event()
+            logged_in_notified = False
+            cookies_saved = False
             setup_task: asyncio.Task[None] | None = None
             watcher_task: asyncio.Task[None] | None = None
             reader_task: asyncio.Task[None] | None = None
+
+            async def capture_and_save() -> bool:
+                nonlocal cookies_saved
+                if cookies_saved:
+                    return True
+                if context is None:
+                    return False
+                cookies = await context.cookies(["https://my.smartthings.com"])
+                active = state_holder["page"]
+                if active is None or not _is_logged_in(active.url, cookies):
+                    return False
+                storage_state = await context.storage_state()
+                res = on_cookies_captured(json.dumps(storage_state))
+                cookies_saved = True
+                await send_json_safe(
+                    {
+                        "type": "success",
+                        "message": "Session saved! Reconnecting bridge...",
+                        **res,
+                    }
+                )
+                done_event.set()
+                return True
 
             async def attach_screencast(target_page: Any) -> None:
                 old_cdp = state_holder.get("cdp")
@@ -256,7 +281,24 @@ class InteractiveBrowserLogin:
                             except Exception:
                                 continue
                             msg_type = str(payload.get("type", "")).lower()
+                            if msg_type == "save":
+                                if await capture_and_save():
+                                    return
+                                await send_json_safe(
+                                    {
+                                        "type": "status",
+                                        "message": (
+                                            "Not signed in yet — finish Samsung sign-in first, "
+                                            "then tap Save & Connect."
+                                        ),
+                                    }
+                                )
+                                continue
                             if msg_type == "close":
+                                try:
+                                    await capture_and_save()
+                                except Exception:
+                                    pass
                                 done_event.set()
                                 return
                             active = state_holder["page"]
@@ -265,6 +307,10 @@ class InteractiveBrowserLogin:
                             try:
                                 keep = await _handle_input_message(active, payload)
                                 if not keep:
+                                    try:
+                                        await capture_and_save()
+                                    except Exception:
+                                        pass
                                     done_event.set()
                                     return
                             except Exception as err:
@@ -272,6 +318,11 @@ class InteractiveBrowserLogin:
                         elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
                             break
                 finally:
+                    if not cookies_saved and context is not None:
+                        try:
+                            await capture_and_save()
+                        except Exception:
+                            pass
                     done_event.set()
 
             async def setup_browser() -> None:
@@ -339,31 +390,31 @@ class InteractiveBrowserLogin:
                     {
                         "type": "status",
                         "message": (
-                            "Sign in to Samsung below (check 'Remember my ID' / 'Stay signed in' "
-                            "for automatic renewal). Cookies will be captured automatically."
+                            "Sign in to Samsung below. Once the dashboard loads, open Settings "
+                            "to enable 'Keep me signed in', then tap 'Save & Connect'."
                         ),
                     }
                 )
 
             async def cookie_watcher() -> None:
+                nonlocal logged_in_notified
                 assert context is not None
                 while not done_event.is_set():
                     try:
-                        active = state_holder["page"]
-                        cookies = await context.cookies(["https://my.smartthings.com"])
-                        if active is not None and _is_logged_in(active.url, cookies):
-                            await asyncio.sleep(1.5)
-                            storage_state = await context.storage_state()
-                            res = on_cookies_captured(json.dumps(storage_state))
-                            await send_json_safe(
-                                {
-                                    "type": "success",
-                                    "message": "Signed in! Reconnecting bridge...",
-                                    **res,
-                                }
-                            )
-                            done_event.set()
-                            return
+                        if not logged_in_notified:
+                            active = state_holder["page"]
+                            cookies = await context.cookies(["https://my.smartthings.com"])
+                            if active is not None and _is_logged_in(active.url, cookies):
+                                logged_in_notified = True
+                                await send_json_safe(
+                                    {
+                                        "type": "logged_in",
+                                        "message": (
+                                            "Signed in! Open SmartThings Settings and enable "
+                                            "'Keep me signed in', then tap 'Save & Connect'."
+                                        ),
+                                    }
+                                )
                     except Exception as err:
                         _LOGGER.debug("Cookie watcher error: %s", err)
                     await asyncio.sleep(1.0)
@@ -408,14 +459,16 @@ class InteractiveBrowserLogin:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if not done_event.is_set() and watch_pending:
-                        await send_json_safe(
-                            {
-                                "type": "error",
-                                "message": (
-                                    "Login session timed out (5 minutes). Click Sign In to retry."
-                                ),
-                            }
-                        )
+                        if not await capture_and_save():
+                            await send_json_safe(
+                                {
+                                    "type": "error",
+                                    "message": (
+                                        "Login session timed out (7 minutes). "
+                                        "Click Sign In to retry."
+                                    ),
+                                }
+                            )
 
             except Exception as err:
                 _LOGGER.exception("Interactive login session error: %s", err)

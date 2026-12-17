@@ -12,7 +12,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -28,7 +28,6 @@ DASHBOARD_URL = "https://my.smartthings.com/location"
 WS_BASE_URL = "wss://my.smartthings.com/socket.io/"
 SESSION_EXPIRING_SOON_DAYS = 3.0
 SESSION_EXTEND_INTERVAL_SECONDS = 1800.0
-SILENT_REFRESH_COOLDOWN_SECONDS = 1800.0
 
 
 class DashboardError(Exception):
@@ -127,11 +126,9 @@ class SmartThingsDashboardClient:
         self,
         storage_state_file: Path | str = DEFAULT_STORAGE_STATE_FILE,
         on_event: Callable[[str, dict[str, Any]], Any] | None = None,
-        silent_refresh_callback: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         self.storage_state_file = Path(storage_state_file)
         self.on_event = on_event
-        self._silent_refresh_callback = silent_refresh_callback
         self._listeners: list[Callable[[str, dict[str, Any]], Any]] = []
         if on_event:
             self._listeners.append(on_event)
@@ -153,7 +150,6 @@ class SmartThingsDashboardClient:
         self._cake_expires: float = 0.0
         self._auth_invalid: bool = False
         self._last_extend_at: float = 0.0
-        self._last_silent_refresh_attempt: float = 0.0
         self._last_error: str | None = None
         self._last_csrf_token: str | None = None
         self._last_cookie_str: str = ""
@@ -395,9 +391,7 @@ class SmartThingsDashboardClient:
             except RuntimeError:
                 pass
 
-    def update_cookies(
-        self, raw_cookies: str, *, reset_silent_cooldown: bool = True
-    ) -> dict[str, Any]:
+    def update_cookies(self, raw_cookies: str) -> dict[str, Any]:
         """Validate, atomically save new cookies, and trigger immediate reconnect."""
         state = parse_cookies_to_storage_state(raw_cookies)
         cookies = state.get("cookies", [])
@@ -409,17 +403,18 @@ class SmartThingsDashboardClient:
         self._write_storage_state(state)
         self._extract_cookies_and_expiry()
         self._auth_invalid = False
-        if reset_silent_cooldown:
-            self._last_silent_refresh_attempt = 0.0
         self._last_error = None
         self._notify_status_listeners()
         self.trigger_reconnect()
         return {"cookies_saved": len(cookies), **self.get_health()}
 
-    async def _wait_or_reconnect(self, seconds: float) -> None:
-        """Sleep for `seconds` unless `trigger_reconnect()` wakes us immediately."""
+    async def _wait_or_reconnect(self, seconds: float | None) -> None:
+        """Sleep for `seconds` (or until `trigger_reconnect()` if None)."""
         try:
-            await asyncio.wait_for(self._reconnect_event.wait(), timeout=seconds)
+            if seconds is None:
+                await self._reconnect_event.wait()
+            else:
+                await asyncio.wait_for(self._reconnect_event.wait(), timeout=seconds)
         except TimeoutError:
             pass
         finally:
@@ -837,7 +832,6 @@ class SmartThingsDashboardClient:
                         auth_res = await self._call_service("authenticate", {})
                         self._auth_invalid = False
                         self._last_extend_at = time.monotonic()
-                        self._last_silent_refresh_attempt = 0.0
                         self._last_error = None
                         self._notify_status_listeners()
                         _LOGGER.info(
@@ -924,40 +918,23 @@ class SmartThingsDashboardClient:
 
             except DashboardAuthError as err:
                 _LOGGER.error("Dashboard auth failed: %s", err)
+                _LOGGER.info(
+                    "Pausing reconnect attempts until fresh cookies are provided "
+                    "via Web UI or /session."
+                )
                 self._auth_invalid = True
                 self._last_error = str(err)
                 self._connected = False
                 self._notify_status_listeners()
-
-                now_mono = time.monotonic()
-                can_silent_refresh = self._silent_refresh_callback is not None and (
-                    self._last_silent_refresh_attempt <= 0
-                    or (now_mono - self._last_silent_refresh_attempt)
-                    >= SILENT_REFRESH_COOLDOWN_SECONDS
-                )
-                if can_silent_refresh:
-                    self._last_silent_refresh_attempt = now_mono
-                    _LOGGER.info("Session expired; attempting silent browser re-authentication...")
-                    refreshed: str | None = None
-                    try:
-                        refreshed = await self._silent_refresh_callback()
-                    except Exception as refresh_err:
-                        _LOGGER.warning("Silent browser re-authentication error: %s", refresh_err)
-                    if refreshed:
-                        self.update_cookies(refreshed, reset_silent_cooldown=False)
-                        continue
-                    _LOGGER.warning(
-                        "Silent browser re-authentication did not complete; "
-                        "manual sign-in required."
-                    )
-
-                await self._wait_or_reconnect(60)
+                if self._running:
+                    await self._wait_or_reconnect(None)
             except Exception as err:
                 _LOGGER.warning("Dashboard connection dropped (%s). Reconnecting in 10s...", err)
                 self._last_error = str(err)
                 self._connected = False
                 self._notify_status_listeners()
-                await self._wait_or_reconnect(10)
+                if self._running:
+                    await self._wait_or_reconnect(10)
             finally:
                 self._connected = False
                 self._notify_status_listeners()

@@ -499,7 +499,7 @@ async def test_async_http_refresh_cookies_uses_get_only_and_detects_login_redire
 
 
 @pytest.mark.asyncio
-async def test_run_loop_silent_refresh_success_and_cooldown(monkeypatch, tmp_path):
+async def test_run_loop_pauses_on_auth_error_until_new_cookies(tmp_path):
     import asyncio
     import time
 
@@ -510,54 +510,48 @@ async def test_run_loop_silent_refresh_success_and_cooldown(monkeypatch, tmp_pat
         encoding="utf-8",
     )
 
-    refreshed_payload = json.dumps(
-        [{"name": "cake_session", "value": "refreshed_cake", "expirationDate": future_exp}]
-    )
-    attempts = []
-
-    async def fake_silent_refresh():
-        attempts.append(len(attempts) + 1)
-        if len(attempts) == 1:
-            return refreshed_payload
-        client._running = False
-        return None
-
-    client = SmartThingsDashboardClient(
-        storage_state_file=state_file,
-        silent_refresh_callback=fake_silent_refresh,
-    )
+    client = SmartThingsDashboardClient(storage_state_file=state_file)
     client._running = True
 
     fetch_calls = []
 
     async def fake_fetch_csrf(cookie_str):
         fetch_calls.append(cookie_str)
-        if len(fetch_calls) >= 2:
-            # Fail again on the refreshed cookie to trigger a second auth error
-            if len(fetch_calls) >= 3:
-                client._running = False
-        raise DashboardAuthError("session expired")
+        if len(fetch_calls) == 1:
+            raise DashboardAuthError("session expired")
+        # After update_cookies() wakes the loop, second attempt sees the fresh cookie
+        client._running = False
+        raise DashboardAuthError("done")
 
     client._fetch_csrf_token = AsyncMock(side_effect=fake_fetch_csrf)
 
-    wait_calls = []
+    paused_waiting = asyncio.Event()
+    real_wait = client._wait_or_reconnect
 
-    async def fake_wait(secs):
-        wait_calls.append(secs)
-        # Advance cooldown check on 2nd failure via clock test below, stop after cooldown test
-        if len(wait_calls) >= 1:
-            client._running = False
+    async def spy_wait(secs):
+        assert secs is None
+        paused_waiting.set()
+        await real_wait(secs)
 
-    client._wait_or_reconnect = AsyncMock(side_effect=fake_wait)
+    client._wait_or_reconnect = spy_wait
 
+    task = asyncio.create_task(client._run_loop())
     try:
-        await asyncio.wait_for(client._run_loop(), timeout=2.0)
+        await asyncio.wait_for(paused_waiting.wait(), timeout=2.0)
+        # Ensure it stays paused without making repeated network calls while expired
+        await asyncio.sleep(0.05)
+        assert len(fetch_calls) == 1
+        assert client.get_health()["session_valid"] is False
+
+        # Updating cookies wakes the loop immediately for a single reconnect attempt
+        fresh_payload = json.dumps(
+            [{"name": "cake_session", "value": "new_cake", "expirationDate": future_exp}]
+        )
+        client.update_cookies(fresh_payload)
+        await asyncio.wait_for(task, timeout=2.0)
     finally:
         await client.stop()
 
-    # First DashboardAuthError triggers silent refresh immediately and retries without waiting 60s
-    assert len(attempts) == 1
-    assert any("refreshed_cake" in c for c in fetch_calls)
-    # Second DashboardAuthError is within 30m cooldown, so silent refresh is NOT called again
-    assert len(wait_calls) == 1
-    assert wait_calls[0] == 60
+    assert len(fetch_calls) == 2
+    assert "old_cake" in fetch_calls[0]
+    assert "new_cake" in fetch_calls[1]

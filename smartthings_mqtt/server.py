@@ -46,13 +46,11 @@ class BridgeServer:
         self.host = host
         self.port = port
         self.app = web.Application()
-        profile_dir = Path(storage_state_file).parent / "browser_profile"
-        self.browser_login = browser_login or InteractiveBrowserLogin(profile_dir=profile_dir)
+        self.browser_login = browser_login or InteractiveBrowserLogin()
 
         # Dashboard Socket.IO client (30-day session)
         self.dashboard = dashboard_client or SmartThingsDashboardClient(
-            storage_state_file=storage_state_file,
-            silent_refresh_callback=self.browser_login.async_silent_refresh,
+            storage_state_file=storage_state_file
         )
 
         # Home Assistant MQTT Bridge (if configured via arg or env)
@@ -153,7 +151,6 @@ class BridgeServer:
         data["mqtt_bridge_connected"] = self.mqtt_bridge.is_connected if self.mqtt_bridge else False
         data["mqtt_enabled"] = self.mqtt_bridge is not None
         data["browser_login_available"] = self.browser_login.is_available()
-        data["browser_profile_exists"] = self.browser_login.has_profile()
         return data
 
     async def handle_health(self, request: web.Request) -> web.Response:

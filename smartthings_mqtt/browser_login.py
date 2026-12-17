@@ -13,18 +13,12 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
-
-from .const import DEFAULT_BROWSER_PROFILE_DIR
 
 _LOGGER = logging.getLogger(__name__)
 
 LOGIN_START_URL = "https://my.smartthings.com"
-SILENT_REFRESH_URL = "https://my.smartthings.com/location"
-SILENT_REFRESH_TIMEOUT_SECONDS = 45.0
-SINGLETON_LOCK_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 DEFAULT_VIEWPORT = {"width": 460, "height": 780}
 SESSION_TIMEOUT_SECONDS = 420
 LAUNCH_TIMEOUT_SECONDS = 120
@@ -62,15 +56,6 @@ def _build_launch_args(display: str | None) -> list[str]:
     if display is None:
         args.insert(0, "--headless=new")
     return args
-
-
-def _cleanup_stale_singleton_locks(profile_dir: Path) -> None:
-    """Remove stale Chromium Singleton* lock files left behind after unclean container stops."""
-    for name in SINGLETON_LOCK_FILES:
-        try:
-            (profile_dir / name).unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _is_logged_in(url: str, cookies: list[dict[str, Any]]) -> bool:
@@ -138,24 +123,14 @@ async def _handle_input_message(page: Any, payload: dict[str, Any]) -> bool:
 
 
 class InteractiveBrowserLogin:
-    """Manages an on-demand interactive Chromium session and silent profile-based refresh."""
+    """Manages an on-demand interactive Chromium session streamed over WebSocket."""
 
-    def __init__(self, profile_dir: Path | str | None = None) -> None:
+    def __init__(self) -> None:
         self._lock = asyncio.Lock()
-        self.profile_dir = (
-            Path(profile_dir) if profile_dir is not None else DEFAULT_BROWSER_PROFILE_DIR
-        )
 
     def is_available(self) -> bool:
         """Return True if Playwright is installed in this Python environment."""
         return importlib.util.find_spec("playwright") is not None
-
-    def has_profile(self) -> bool:
-        """Return True when a non-empty persistent Chromium profile exists on disk."""
-        try:
-            return self.profile_dir.is_dir() and any(self.profile_dir.iterdir())
-        except OSError:
-            return False
 
     async def run_websocket_session(
         self,
@@ -191,6 +166,7 @@ class InteractiveBrowserLogin:
 
         async with self._lock:
             xvfb_proc: subprocess.Popen[bytes] | None = None
+            browser = None
             context = None
             pw_ctx: Any = None
             pw = None
@@ -326,7 +302,7 @@ class InteractiveBrowserLogin:
                     done_event.set()
 
             async def setup_browser() -> None:
-                nonlocal xvfb_proc, pw_ctx, pw, context
+                nonlocal xvfb_proc, pw_ctx, pw, browser, context
                 from playwright.async_api import async_playwright
 
                 await send_json_safe({"type": "status", "message": "Starting browser runtime..."})
@@ -345,22 +321,20 @@ class InteractiveBrowserLogin:
                 if display:
                     launch_env["DISPLAY"] = display
 
-                self.profile_dir.mkdir(parents=True, exist_ok=True)
-                _cleanup_stale_singleton_locks(self.profile_dir)
-
-                context = await pw.chromium.launch_persistent_context(
-                    user_data_dir=str(self.profile_dir),
+                browser = await pw.chromium.launch(
                     headless=display is None,
                     args=_build_launch_args(display),
                     ignore_default_args=["--enable-automation"],
                     env=launch_env,
-                    viewport=DEFAULT_VIEWPORT,
-                    user_agent=USER_AGENT,
                 )
                 if done_event.is_set():
                     return
 
-                page = context.pages[0] if context.pages else await context.new_page()
+                context = await browser.new_context(
+                    viewport=DEFAULT_VIEWPORT,
+                    user_agent=USER_AGENT,
+                )
+                page = await context.new_page()
 
                 def on_new_page(new_page: Any) -> None:
                     asyncio.create_task(attach_screencast(new_page))
@@ -495,6 +469,11 @@ class InteractiveBrowserLogin:
                         await context.close()
                     except Exception:
                         pass
+                if browser is not None:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
                 if pw_ctx is not None and pw is not None:
                     try:
                         await pw_ctx.__aexit__(None, None, None)
@@ -509,99 +488,3 @@ class InteractiveBrowserLogin:
                             xvfb_proc.kill()
                         except Exception:
                             pass
-
-    async def async_silent_refresh(
-        self, timeout: float = SILENT_REFRESH_TIMEOUT_SECONDS
-    ) -> str | None:
-        """Attempt headless silent SSO re-login using the saved persistent Chromium profile."""
-        if not self.is_available() or not self.has_profile():
-            return None
-        if self._lock.locked():
-            _LOGGER.debug("Skipping silent refresh: browser lock is held.")
-            return None
-
-        async with self._lock:
-            pw_ctx: Any = None
-            pw = None
-            context = None
-            try:
-                from playwright.async_api import async_playwright
-
-                _cleanup_stale_singleton_locks(self.profile_dir)
-                pw_ctx = async_playwright()
-                pw = await pw_ctx.__aenter__()
-                context = await pw.chromium.launch_persistent_context(
-                    user_data_dir=str(self.profile_dir),
-                    headless=True,
-                    args=_build_launch_args(None),
-                    ignore_default_args=["--enable-automation"],
-                    viewport=DEFAULT_VIEWPORT,
-                    user_agent=USER_AGENT,
-                )
-
-                old_cookies = await context.cookies(["https://my.smartthings.com"])
-                old_cake = next(
-                    (
-                        str(c.get("value", ""))
-                        for c in old_cookies
-                        if c.get("name") == "cake_session" and c.get("value")
-                    ),
-                    None,
-                )
-                try:
-                    await context.clear_cookies(name="cake_session")
-                except TypeError:
-                    await context.clear_cookies()
-
-                page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto(SILENT_REFRESH_URL, wait_until="domcontentloaded", timeout=30000)
-
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + timeout
-                while True:
-                    cookies = await context.cookies(["https://my.smartthings.com"])
-                    new_cake = next(
-                        (
-                            str(c.get("value", ""))
-                            for c in cookies
-                            if c.get("name") == "cake_session" and c.get("value")
-                        ),
-                        None,
-                    )
-                    if _is_logged_in(page.url, cookies) and new_cake and new_cake != old_cake:
-                        await asyncio.sleep(1.0)
-                        storage_state = await context.storage_state()
-                        _LOGGER.info(
-                            "Silent headless re-authentication succeeded; "
-                            "captured fresh cake_session."
-                        )
-                        return json.dumps(storage_state)
-                    if loop.time() >= deadline:
-                        break
-                    await asyncio.sleep(min(1.0, max(0.05, deadline - loop.time())))
-
-                parsed = urlsplit(page.url or "")
-                redacted_url = (
-                    f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                    if parsed.netloc
-                    else parsed.path
-                )
-                _LOGGER.warning(
-                    "Silent headless re-authentication timed out at %s; manual sign-in required.",
-                    redacted_url or "unknown",
-                )
-                return None
-            except Exception as err:
-                _LOGGER.warning("Silent headless re-authentication failed: %s", err)
-                return None
-            finally:
-                if context is not None:
-                    try:
-                        await context.close()
-                    except Exception:
-                        pass
-                if pw_ctx is not None and pw is not None:
-                    try:
-                        await pw_ctx.__aexit__(None, None, None)
-                    except Exception:
-                        pass
